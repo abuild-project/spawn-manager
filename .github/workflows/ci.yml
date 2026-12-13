@@ -42,6 +42,6 @@ jobs:
             set -eu
             test "$(id -u)" -ne 0
             make clean
-            make -j8
+            make -j8 all spawn_tests
             make tests
           '
