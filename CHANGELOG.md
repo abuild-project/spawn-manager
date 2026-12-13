@@ -16,6 +16,8 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
 ### Fixed
 
 - Parallel builds of the manager and test runner now use separate object
