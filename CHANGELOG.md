@@ -16,6 +16,11 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+### Fixed
+
+- Parallel builds of the manager and test runner now use separate object
+  directories for their shared sources.
+
 ## [0.3.0] - 2026-10-18
 
 ### Added
