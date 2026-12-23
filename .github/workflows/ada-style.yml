@@ -1,0 +1,46 @@
+name: Ada Style
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ada-style-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ada-style:
+    name: Ada Style
+    runs-on: ubuntu-24.04
+    container: python:3.13-trixie
+    timeout-minutes: 10
+    steps:
+      - name: Check out the pull request head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check out Ada Style
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: abuild-project/ada-style
+          ref: 1086324c7836a66175487a2611ce26de8f6f22a9 # v0.1.0
+          path: .ada-style
+          persist-credentials: false
+      - name: Install the pinned Libadalang
+        run: |
+          python3 -m venv .ada-style/.venv
+          .ada-style/.venv/bin/python -m pip install --no-deps \
+            --only-binary=:all: --require-hashes \
+            -r .ada-style/scripts/ada-style-requirements.txt
+      - name: Report new findings
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          base=$(git merge-base HEAD "$BASE_SHA")
+          .ada-style/.venv/bin/python .ada-style/scripts/check_ada_style.py \
+            --profile ada-style.toml --base "$base"

@@ -53,6 +53,11 @@ Set `SPAWN_CI_IMAGE` to override the local image name,
 `DOCKER_PLATFORM` to override the default `linux/amd64` platform, and
 `SPAWN_CI_NETWORK` to override the default `none` network mode.
 
+The [Ada Style workflow](../workflows/ada-style.yml) runs separately for pull
+requests and reports new style findings against the merge base. For the local
+check, follow the [contribution guide](../../CONTRIBUTING.md#source-style). The
+`.github/ci/run` helper builds and tests Spawn Manager.
+
 The weekly release-integrity workflow verifies every repository tag against
 `.github/maintained-release-tags`. Each published row pins the stable semantic
 version, peeled target commit and complete annotated tag object. A planned tag
