@@ -1,0 +1,14 @@
+source_dirs = ["src", "tools", "tests", "perf"]
+rules = [
+    "with-layout",
+    "profile-opening",
+    "body-is",
+    "package-is",
+    "arrow-alignment",
+    "colon-alignment",
+    "subprogram-separator",
+    "contract-comment",
+    "contract-comment-gap",
+    "final-newline",
+]
+separator_widths = [70, 73]
