@@ -67,6 +67,21 @@ process-group, reaping and kernel-fallback behavior.
 
 Comments describe invariants and trade-offs rather than restating syntax.
 
+Pull requests use Ada Style with the [project profile](ada-style.toml) to
+report new findings. For local checks, put the Ada Style checkout at
+`.ada-style/` in the project root and check out the revision pinned in
+[the workflow](.github/workflows/ada-style.yml). Follow the virtual environment
+and dependency steps in the
+[Ada Style installation guide](https://github.com/abuild-project/ada-style#setup).
+From the Spawn Manager checkout, add new Ada files to the index and run:
+
+```sh
+git fetch origin master
+base=$(git merge-base HEAD origin/master) &&
+    .ada-style/.venv/bin/python .ada-style/scripts/check_ada_style.py \
+        --profile ada-style.toml --base "$base"
+```
+
 ## Commits and pull requests
 
 Use Conventional Commit subjects with an optional narrow scope. Keep subjects

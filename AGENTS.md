@@ -42,6 +42,17 @@ caller and the dedicated process manager.
   because the aggregate percentage remains high. For production C, run the
   direct POSIX suite and report that the current coverage target excludes C
   until the dedicated follow-up in `WORK_QUEUE.md` is implemented.
+- Run [Ada Style](https://github.com/abuild-project/ada-style) before
+  submitting a pull request that changes Ada files. Use the version pinned in
+  `.github/workflows/ada-style.yml`, the profile `ada-style.toml` and the merge
+  base with `master` as `--base`, so only new findings count. Add new Ada
+  files to the index first.
+- Every pull request needs a passing `Ada Style` check. If Ada Style is
+  unavailable locally, record the limitation in the handoff and use the
+  hosted check.
+- Fix new findings. For a wrong finding or a fix that would make the code
+  harder to read, correct Ada Style and update the pin or disable the rule
+  in `ada-style.toml`. Explain the decision in the pull request.
 - Run `make doc` after changing Markdown, Pages links or documentation build
   rules. Run `make perf` only for execution-path or performance work.
 - Build the relevant prerequisites before running a binary. Treat every CI job
@@ -54,9 +65,10 @@ caller and the dedicated process manager.
 
 - Keep manually maintained Ada and C source lines within 80 columns.
 - End every source and documentation file with a newline.
-- Ada uses three-space indentation and the surrounding GNAT style. Align named
-  associations, retain blank lines between declaration groups and logical
-  phases, and keep the build warning-free without redundant `use` clauses.
+- Ada uses three-space indentation and the surrounding GNAT style. Align
+  named associations and the colons of consecutive declarations, retain
+  blank lines between declaration groups and logical phases, and keep the
+  build warning-free without redundant `use` clauses.
 - Keep each Ada package cohesive and narrowly responsible. The specification
   is its public contract: expose only what callers need, keep representation
   and lifecycle helpers private, and split a unit when protocol, transport or
