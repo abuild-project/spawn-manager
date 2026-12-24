@@ -16,6 +16,12 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+### Fixed
+
+- Pool cancellation and catchable manager shutdown now give requests up to
+  100 ms to clean up on `SIGTERM` before sending `SIGKILL` to surviving group
+  members. Shell children retain this grace period after the shell exits.
+
 ## [0.3.1] - 2026-12-13
 
 ### Fixed

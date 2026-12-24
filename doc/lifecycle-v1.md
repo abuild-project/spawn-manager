@@ -1,7 +1,7 @@
 # Spawn Manager lifecycle version 1
 
 This document defines lifecycle contract version 1: process ownership,
-cancellation and containment. The unchanged lifecycle contract applies to wire
+cancellation and containment. This lifecycle contract applies to wire
 protocol versions 1 and 2; its version is independent of the wire version.
 The public API is declared in [`Spawn.Pool`](../src/spawn-pool.ads). Current
 request and result encoding is defined by [protocol version 2](protocol-v2.md);
@@ -39,10 +39,11 @@ Every request owns a new process group. Timeouts terminate and reap the group.
 Normal leader exit also terminates and reaps remaining group members before
 the exit or signal result is returned.
 
-The leader remains unreaped until all request-group signals have been sent, so
-its numeric process-group identity cannot be recycled into an unrelated
-target. The manager stops publishing that identity to its signal handler
-before the final reap.
+The leader remains unreaped while signals use the numeric process-group
+identity. The manager retires that identity when reaping the leader. On Linux
+with process-group pidfd signaling, cancellation can reap the leader before
+the final signal. The pidfd still refers to the original group, even after
+the numeric identity becomes reusable.
 
 If group signaling or leader reaping fails before the identity is retired, the
 manager makes one final group-kill attempt and fail-stops instead of resuming
@@ -112,16 +113,23 @@ Queue retains the missing unlimited-limit fault injection and boundedness
 evidence.
 
 The attached manager signal handler invokes the synchronized C shutdown hook,
-then exits. The hook closes the fork gate and kills the still-pinned group.
-It then waits for the normal executor to acknowledge complete leader and
-descendant reaping; it does not introduce a competing `waitpid` owner. A
+then exits. The hook closes the fork gate and sends `SIGTERM` to the group.
+The manager sends `SIGKILL` to any remaining members when the 100 ms grace
+period expires. This deadline still applies if the leader exits earlier. A
+pidfd lets the executor reap the whole group and finish before the deadline.
+Where group pidfd signaling is unavailable, the waitable leader pins the
+numeric group identity until the final signal. All managers receive their
+interrupt before the pool waits for active callers, so grace periods overlap.
+
+The hook waits for the normal executor to acknowledge complete leader and
+descendant reaping. The executor remains the sole `waitpid` owner. A
 mutex-protected in-progress flag spans the interval after the numeric group
 identity is retired but before descendant collection finishes.
 
 The reap acknowledgement has a fixed one-second wait, below the pool's
 three-second manager wait. If the executor cannot finish, the manager
 fail-stops with status 125 instead of waiting indefinitely or reporting normal
-shutdown. Executor-side containment failure does not wait for itself. A
+shutdown. Executor-side containment failure sends `SIGKILL` immediately. A
 fail-stop cannot promise that uncollectable children have been reaped; their
 eventual collection belongs to the next subreaper or host init. The pool owns
 socket-path cleanup after the manager has terminated.

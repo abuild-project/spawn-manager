@@ -49,6 +49,8 @@
 #define POLL_SLICE_MS 10
 #define TERMINATION_GRACE_MS 100
 #define SHUTDOWN_REAP_WAIT_MS 1000
+/* Linux pidfd_send_signal group selector, available since Linux 6.9. */
+#define PIDFD_PROCESS_GROUP_FLAG (1U << 2)
 
 /*
  * ERROR_FD is the sole descriptor intentionally kept across child setup. The
@@ -69,6 +71,14 @@ extern char **environ;
 static pthread_mutex_t group_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t active_group;
 static int shutdown_requested;
+/*
+ * Protected by group_state_lock. Zero means no SIGTERM was sent, a positive
+ * value is the shared monotonic deadline, and -1 means no escalation remains.
+ * On kernels with group pidfd signaling, cancellation can safely reap the
+ * leader during grace. The executor keeps the descriptor until group cleanup.
+ */
+static int64_t group_kill_deadline;
+static int group_pidfd = -1;
 /*
  * Protected by group_state_lock. Unlike the process-group identity this stays
  * set after leader retirement until descendant reaping has also completed.
@@ -481,6 +491,20 @@ static int open_pidfd(pid_t pid)
 #endif
 }
 
+/* Address the kernel group identity pinned by the leader's pidfd. */
+static int signal_pidfd_group(int fd, int signal_number)
+{
+#ifdef SYS_pidfd_send_signal
+	return (int)syscall(SYS_pidfd_send_signal, fd, signal_number,
+		(siginfo_t *)NULL, PIDFD_PROCESS_GROUP_FLAG);
+#else
+	(void)fd;
+	(void)signal_number;
+	errno = ENOSYS;
+	return -1;
+#endif
+}
+
 /*
  * Wait for either successful exec (pipe EOF), a pre-exec error record or the
  * request deadline. The pipe closes on both exec and child exit, so this phase
@@ -513,7 +537,7 @@ static int wait_for_exec(
 
 /*
  * Observe request-leader exit without reaping it. Retaining the zombie pins
- * the numeric process-group identity until every group signal has been sent.
+ * the process group for signals that still use its numeric identity.
  * Return 1 after observation, 0 at the deadline and -1 on a wait error.
  */
 static int observe_leader(
@@ -603,8 +627,8 @@ static int reap_terminated_leader(
 		int wait_error;
 
 		/*
-		 * waitpid and identity retirement share the mutex so the shutdown task
-		 * either signals the still-pinned group first or observes no group.
+		 * Retire the numeric identity atomically with waitpid so the shutdown
+		 * task can never signal a recycled number.
 		 */
 		lock_group_state();
 		waited = waitpid(pid, &ignored_status, WNOHANG);
@@ -655,18 +679,71 @@ static int reap_group(pid_t group, int64_t deadline)
 	}
 }
 
-/*
- * Terminate one request group while its unreaped leader pins the numeric group
- * identity. Optional grace is reserved for timeout and error cleanup; normal
- * post-exit cleanup sends both signals immediately. Stop publishing the group
- * before reaping can make its number reusable. A descendant which changes its
- * process group or session is outside this contract and requires cgroup policy.
- */
-static int terminate_group(
-	pid_t pid,
-	int allow_grace,
-	int *leader_reaped)
+/* Try to retain a signalable group identity even after the leader is reaped. */
+static int open_group_pidfd(pid_t pid)
 {
+	int fd = open_pidfd(pid);
+
+	if (fd >= 0 && signal_pidfd_group(fd, 0) < 0) {
+		(void)close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+/* All group signals share the lock with numeric identity retirement. */
+static int signal_active_group(int signal_number)
+{
+	if (group_pidfd >= 0)
+		return signal_pidfd_group(group_pidfd, signal_number);
+	if (active_group == 0) {
+		errno = ESRCH;
+		return -1;
+	}
+	return kill(-active_group, signal_number);
+}
+
+/* Escalate once while holding the group lock, even after early leader reap. */
+static int kill_active_group(void)
+{
+	if (group_kill_deadline < 0)
+		return 0;
+	if (signal_active_group(SIGKILL) < 0 && errno != ESRCH)
+		return -1;
+	group_kill_deadline = -1;
+	return 0;
+}
+
+/* Start termination under the lock without shortening an existing grace. */
+static int start_group_termination(int allow_grace)
+{
+	int64_t started;
+
+	if (group_kill_deadline != 0)
+		return 0;
+	started = allow_grace ? monotonic_milliseconds() : -1;
+	if (signal_active_group(SIGTERM) < 0) {
+		if (errno != ESRCH)
+			return -1;
+		group_kill_deadline = -1;
+		return 0;
+	}
+	if (started < 0)
+		return kill_active_group();
+	group_kill_deadline = started + TERMINATION_GRACE_MS;
+	return 0;
+}
+
+/*
+ * Finish group cleanup as the sole reaper. The cancellation pidfd allows the
+ * whole group to be collected early even if its shell leader exits first.
+ * With numeric signaling, keep the leader pinned until the final signal.
+ */
+static int terminate_group(pid_t pid, int allow_grace, int *leader_reaped)
+{
+	int fd;
+	int killed;
+	int remaining;
 	int64_t deadline;
 
 	lock_group_state();
@@ -675,39 +752,53 @@ static int terminate_group(
 		errno = ECHILD;
 		return -1;
 	}
+	if (start_group_termination(allow_grace) < 0) {
+		unlock_group_state();
+		return -1;
+	}
+	deadline = group_kill_deadline;
+	fd = group_pidfd;
 	unlock_group_state();
 
-	if (kill(-pid, SIGTERM) < 0 && errno != ESRCH)
-		return -1;
-	deadline = monotonic_milliseconds() + TERMINATION_GRACE_MS;
-	while (allow_grace && remaining_milliseconds(deadline) > 0) {
-		struct timespec pause = {
-			0, POLL_SLICE_MS * 1000 * 1000
-		};
-		(void)nanosleep(&pause, NULL);
+	if (deadline > 0 && fd >= 0) {
+		siginfo_t ignored;
+		int observed = observe_leader(pid, fd, deadline, &ignored);
+
+		if (observed < 0)
+			return -1;
+		if (observed > 0) {
+			if (reap_observed_leader(pid) < 0)
+				return -1;
+			*leader_reaped = 1;
+			if (reap_group(pid, deadline) == 0)
+				return 0;
+			if (errno != ETIMEDOUT)
+				return -1;
+		}
 	}
-	if (kill(-pid, SIGKILL) < 0 && errno != ESRCH)
+	while (deadline > 0 && (remaining = remaining_milliseconds(deadline)) > 0)
+		(void)poll(NULL, 0, remaining);
+
+	lock_group_state();
+	killed = kill_active_group();
+	unlock_group_state();
+	if (killed < 0)
 		return -1;
-	if (reap_terminated_leader(pid, leader_reaped) < 0)
+	if (!*leader_reaped && reap_terminated_leader(pid, leader_reaped) < 0)
 		return -1;
 	return reap_group(
 		pid, monotonic_milliseconds() + TERMINATION_GRACE_MS);
 }
 
-/*
- * Prevent a later fork and kill the still-pinned request group. Do not wait:
- * executor-side fail-stop also uses this hook and must not await itself.
- */
-static void request_shutdown(void)
+/* Fail closed immediately when containment or the reap bound is lost. */
+static _Noreturn void fail_stop(void)
 {
-	pid_t group;
-
 	lock_group_state();
 	shutdown_requested = 1;
-	group = active_group;
-	if (group > 0)
-		(void)kill(-group, SIGKILL);
+	if (active_group > 0 || group_pidfd >= 0)
+		(void)signal_active_group(SIGKILL);
 	unlock_group_state();
+	_exit(CONTAINMENT_FAILURE_EXIT);
 }
 
 /*
@@ -721,34 +812,57 @@ static void wait_for_request_reaping(void)
 	int64_t deadline;
 
 	if (started < 0)
-		_exit(CONTAINMENT_FAILURE_EXIT);
+		fail_stop();
 	deadline = started > INT64_MAX - SHUTDOWN_REAP_WAIT_MS
 		? INT64_MAX : started + SHUTDOWN_REAP_WAIT_MS;
 	for (;;) {
 		int pending;
-		struct timespec pause = { 0, POLL_SLICE_MS * 1000 * 1000 };
+		int pause = POLL_SLICE_MS;
+		int escalated = 0;
 
 		lock_group_state();
 		pending = request_in_progress;
+		if ((active_group > 0 || group_pidfd >= 0)
+		    && group_kill_deadline > 0) {
+			int remaining = remaining_milliseconds(group_kill_deadline);
+
+			/* Unblock an executor whose leader did not honor SIGTERM. */
+			if (remaining == 0)
+				escalated = kill_active_group();
+			else if (remaining < pause)
+				pause = remaining;
+		}
 		unlock_group_state();
+		if (escalated < 0)
+			fail_stop();
 		if (!pending)
 			return;
 		if (remaining_milliseconds(deadline) == 0)
-			_exit(CONTAINMENT_FAILURE_EXIT);
-		(void)nanosleep(&pause, NULL);
+			fail_stop();
+		(void)poll(NULL, 0, pause);
 	}
 }
 
 /*
- * GNAT interrupt-task hook: prevent another fork, kill the published group and
+ * GNAT interrupt-task hook: close the fork gate, start group termination and
  * await the executor's final reap before the Ada handler exits the manager.
  * Waiting uses no Ada runtime or competing waitpid owner and preserves errno.
  */
 void spawn_posix_terminate_current(void)
 {
 	int saved_errno = errno;
+	int started = 0;
 
-	request_shutdown();
+	lock_group_state();
+	shutdown_requested = 1;
+	if (active_group > 0 && group_kill_deadline >= 0) {
+		if (group_pidfd < 0)
+			group_pidfd = open_group_pidfd(active_group);
+		started = start_group_termination(1);
+	}
+	unlock_group_state();
+	if (started < 0)
+		fail_stop();
 	wait_for_request_reaping();
 	errno = saved_errno;
 }
@@ -1034,8 +1148,7 @@ cleanup:
 	}
 	if (containment_failed) {
 		/* Never resume the manager after losing request-group ownership. */
-		request_shutdown();
-		_exit(CONTAINMENT_FAILURE_EXIT);
+		fail_stop();
 	}
 	if (manager_signals_blocked
 	    && set_manager_signal_mask(
@@ -1047,6 +1160,11 @@ cleanup:
 		_exit(CONTAINMENT_FAILURE_EXIT);
 	}
 	/* All leader and descendant waits precede this shutdown acknowledgement. */
+	if (group_pidfd >= 0) {
+		(void)close(group_pidfd);
+		group_pidfd = -1;
+	}
+	group_kill_deadline = 0;
 	request_in_progress = 0;
 	unlock_group_state();
 	if (pidfd >= 0)

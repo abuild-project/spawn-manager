@@ -31,10 +31,25 @@ import time
 
 
 PR_SET_CHILD_SUBREAPER = 36
-WORKER = """import json, os, signal
+WORKER_IMPORTS = """import json, os, signal
 from pathlib import Path
+"""
+GRACEFUL_WORKER = """import time
+
+def cleanup(signum, frame):
+    # Give a shell leader time to exit before its child removes the marker.
+    time.sleep(0.03)
+    Path('cleanup.marker').unlink()
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, cleanup)
+Path('cleanup.marker').touch()
+"""
+PROCESS_TREE = """
 child = os.fork()
 if child == 0:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    Path('descendant.ready').touch()
     while True:
         signal.pause()
 ready = Path('ready.json.new')
@@ -168,19 +183,38 @@ def check_socket_paths():
           flush=True)
 
 
+def direct_children():
+    """List our children even on kernels without the procfs children file."""
+    pid = os.getpid()
+    children = Path(f"/proc/{pid}/task/{pid}/children")
+    try:
+        return [int(value) for value in children.read_text().split()]
+    except FileNotFoundError:
+        # The single-threaded harness is the only waiter for these processes.
+        children = []
+        for status in Path("/proc").glob("[0-9]*/status"):
+            try:
+                lines = status.read_text(errors="replace").splitlines()
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if any(line.startswith("PPid:") and int(line.split()[1]) == pid
+                   for line in lines):
+                children.append(int(status.parent.name))
+        return children
+
+
 def recover(manager):
     """Kill and reap private test subjects even when the assertion fails."""
     if manager.poll() is None:
         manager.kill()
         manager.wait(timeout=5)
-    children = Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children")
     # No other subprocess is active. Unreaped children cannot reuse a PID.
     # Repeat: killing an adopted parent can expose another live generation.
     deadline = time.monotonic() + 5
     while True:
-        for value in children.read_text().split():
+        for pid in direct_children():
             try:
-                os.kill(int(value), signal.SIGKILL)
+                os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
         try:
@@ -196,12 +230,11 @@ def check_recovery():
     with tempfile.TemporaryDirectory(prefix="spawn-recovery-") as temporary:
         directory = Path(temporary)
         worker = directory / "worker.py"
-        worker.write_text(WORKER)
+        worker.write_text(WORKER_IMPORTS + PROCESS_TREE)
         manager = subprocess.Popen(
             ["/bin/bash", "-c",
              shlex.join([sys.executable, str(worker)]) + "; :"],
             cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        children = Path(f"/proc/{os.getpid()}/task/{os.getpid()}/children")
         try:
             ready = directory / "ready.json"
             wait_until(ready.is_file, manager, "recovery fixture not ready")
@@ -210,7 +243,7 @@ def check_recovery():
             for pid in members:
                 os.kill(pid, 0)
             recover(manager)
-            require(not children.read_text().strip(),
+            require(not direct_children(),
                     "recovery returned with unreaped private children")
         finally:
             # Independent rescue must not depend on the helper under test.
@@ -219,9 +252,9 @@ def check_recovery():
                 manager.wait(timeout=5)
             deadline = time.monotonic() + 5
             while True:
-                for value in children.read_text().split():
+                for pid in direct_children():
                     try:
-                        os.kill(int(value), signal.SIGKILL)
+                        os.kill(pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                 try:
@@ -239,7 +272,7 @@ def exercise(executable, version, kind, termination):
     with tempfile.TemporaryDirectory(prefix="spawn-reaping-") as temporary:
         directory = Path(temporary)
         worker = directory / "worker.py"
-        worker.write_text(WORKER)
+        worker.write_text(WORKER_IMPORTS + GRACEFUL_WORKER + PROCESS_TREE)
         with (directory / "manager.log").open("wb") as output:
             manager = subprocess.Popen(
                 [str(executable), "8192", "manager.sock"], cwd=directory,
@@ -254,6 +287,10 @@ def exercise(executable, version, kind, termination):
                         request(kind, version, worker, directory))
                     ready = directory / "ready.json"
                     wait_until(ready.is_file, manager, "request not ready")
+                    wait_until((directory / "descendant.ready").is_file,
+                               manager, "SIGTERM-ignoring descendant not ready")
+                    marker = directory / "cleanup.marker"
+                    require(marker.is_file(), "cleanup marker was not created")
                     members = json.loads(ready.read_text())
                     require(len(members) == 2, "missing descendant fixture")
                     for pid in members:
@@ -261,6 +298,8 @@ def exercise(executable, version, kind, termination):
                     os.kill(manager.pid, termination)
                     require(manager.wait(timeout=3) == 0,
                             "catchable shutdown did not complete normally")
+                    require(not marker.exists(),
+                            f"{kind}/{termination.name} interrupted cleanup")
                 adopted = collect_children()
                 require(not adopted,
                         f"{kind}/{termination.name} left adopted children: "

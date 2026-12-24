@@ -578,6 +578,88 @@ package body Spawn.Pool.Tests is
 
    -------------------------------------------------------------------------
 
+   procedure Cleanup_Terminates_Gracefully
+   is
+      use Ada.Directories;
+      use Ada.Real_Time;
+
+      Directory : constant String := "obj/cancel-"
+        & Anet.Util.Random_String (Len => 8);
+      Marker    : constant String := Directory & "/marker";
+      Script    : constant String :=
+        "trap ""/bin/sleep 0.03; /bin/rm marker; exit 0"" TERM; "
+        & ": > marker; /bin/sleep 30";
+      Created   : Boolean := False;
+
+      procedure Check_Cancellation (Structured : Boolean);
+      --  Cancel only after the request has installed its cleanup handler.
+
+      procedure Check_Cancellation (Structured : Boolean)
+      is
+         task Worker is
+            entry Start;
+         end Worker;
+
+         task body Worker is
+            Request : Spawn.Protocol.Exec_Request_Type;
+         begin
+            accept Start;
+            if Structured then
+               Request.Executable := To_Unbounded_String ("/bin/bash");
+               Request.Arguments.Append ("-c");
+               Request.Arguments.Append (Script);
+               Request.Directory := To_Unbounded_String
+                 (Full_Name (Directory));
+               Request.Timeout := 5_000;
+               Spawn.Pool.Execute_Checked (Request => Request);
+            else
+               --  Keep the manager's shell as the leader of the worker.
+               Spawn.Pool.Execute
+                 (Command   => "/bin/bash -c '" & Script & "'; :",
+                  Directory => Full_Name (Directory),
+                  Timeout   => 5_000);
+            end if;
+         exception
+            when Spawn.Pool.Command_Failed | Spawn.Pool.Pool_Error => null;
+         end Worker;
+
+         Deadline : Time;
+      begin
+         Spawn.Pool.Init (Manager_Path => Manager_Path);
+         Worker.Start;
+         Deadline := Clock + Seconds (S => 3);
+         while not Exists (Name => Marker) and then Clock < Deadline loop
+            delay 0.010;
+         end loop;
+         Assert (Condition => Exists (Name => Marker),
+                 Message   => "cancellation fixture did not start");
+         Spawn.Pool.Cleanup;
+         Assert (Condition => not Exists (Name => Marker),
+                 Message   => "pool cleanup interrupted SIGTERM handler for "
+                   & (if Structured then "structured request"
+                      else "shell request"));
+      exception
+         when others =>
+            abort Worker;
+            Spawn.Pool.Cleanup;
+            raise;
+      end Check_Cancellation;
+   begin
+      Create_Directory (New_Directory => Directory);
+      Created := True;
+      Check_Cancellation (Structured => False);
+      Check_Cancellation (Structured => True);
+      Delete_Directory (Directory => Directory);
+   exception
+      when others =>
+         if Created then
+            Delete_Tree (Directory => Directory);
+         end if;
+         raise;
+   end Cleanup_Terminates_Gracefully;
+
+   -------------------------------------------------------------------------
+
    procedure Command_Timeout
    is
       use Ada.Real_Time;
@@ -1566,6 +1648,9 @@ package body Spawn.Pool.Tests is
       T.Add_Test_Routine
         (Routine => Execute_Nonterminating_Command'Access,
          Name    => "Execute non-terminating command");
+      T.Add_Test_Routine
+        (Routine => Cleanup_Terminates_Gracefully'Access,
+         Name    => "Let cancelled requests clean up on SIGTERM");
       T.Add_Test_Routine
         (Routine => Execute_Shell_Environment'Access,
          Name    => "Preserve shell manager environment");

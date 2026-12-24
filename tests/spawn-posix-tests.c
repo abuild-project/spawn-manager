@@ -1494,7 +1494,7 @@ static void run_threaded_group_publication(
 	wrapper_owner = -1;
 	require(execution.return_code == 0
 		&& execution.result.kind == SPAWN_POSIX_SIGNALED
-		&& execution.result.signal_number == SIGKILL,
+		&& execution.result.signal_number == SIGTERM,
 		"threaded shutdown missed the unpublished request group");
 }
 
