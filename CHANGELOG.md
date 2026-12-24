@@ -16,6 +16,8 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-24
+
 ### Fixed
 
 - Pool cancellation and catchable manager shutdown now give requests up to

@@ -29,7 +29,7 @@ execution core. There is no intermediate `spawn_wrapper` process.
 
 ## Status and platform
 
-The latest stable release is **0.3.1**. It uses fixed protocol 2 with shared
+The latest stable release is **0.3.2**. It uses fixed protocol 2 with shared
 output and requires its matching library and manager. Protocol 1 remains
 historical, without negotiation or compatibility fallback. The existing shell
 API is retained. Changes are collected in the
