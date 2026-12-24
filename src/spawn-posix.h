@@ -96,7 +96,8 @@ int spawn_posix_execute(
 	struct spawn_posix_result *result);
 
 /*
- * Kill the active request group, if any, and await its executor's final reap.
+ * Give the active group up to 100 ms after SIGTERM before escalating to
+ * SIGKILL, and await the executor's final reap.
  *
  * This function is called by GNAT's SIGINT/SIGTERM interrupt-server task. It
  * synchronizes through a process-local mutex with fork publication and exact

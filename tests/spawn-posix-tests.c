@@ -448,6 +448,39 @@ static int fixture_orphan(void)
 	return 0;
 }
 
+/* Publish readiness only after SIGTERM can be consumed without a race. */
+static void await_fixture_termination(void)
+{
+	sigset_t mask;
+	int signal_number;
+
+	require(sigemptyset(&mask) == 0 && sigaddset(&mask, SIGTERM) == 0
+		&& sigprocmask(SIG_BLOCK, &mask, NULL) == 0,
+		"block fixture SIGTERM before publishing readiness");
+	require(puts("ready") >= 0 && fflush(stdout) == 0,
+		"publish cancellation fixture readiness");
+	require(sigwait(&mask, &signal_number) == 0 && signal_number == SIGTERM,
+		"wait for fixture SIGTERM");
+}
+
+/* Give the child work after the default SIGTERM action kills its leader. */
+static int fixture_cancel_tree(const char *marker)
+{
+	pid_t child = fork();
+
+	require(child >= 0, "fork delayed cleanup fixture");
+	if (child == 0) {
+		struct timespec pause = { 0, 30 * 1000 * 1000 };
+
+		await_fixture_termination();
+		require(nanosleep(&pause, NULL) == 0, "delay marker cleanup");
+		require(unlink(marker) == 0, "remove cancellation marker");
+		return 0;
+	}
+	for (;;)
+		pause();
+}
+
 static int write_repeated(int descriptor, size_t count, char value)
 {
 	char buffer[4096];
@@ -565,6 +598,12 @@ static int fixture(int argc, char *argv[], char *envp[])
 		return fixture_tree();
 	if (strcmp(argv[2], "orphan") == 0)
 		return fixture_orphan();
+	if (strcmp(argv[2], "term-exit") == 0 && argc == 4) {
+		await_fixture_termination();
+		return atoi(argv[3]);
+	}
+	if (strcmp(argv[2], "cancel-tree") == 0 && argc == 4)
+		return fixture_cancel_tree(argv[3]);
 	if (strcmp(argv[2], "containment") == 0) {
 		int parent_signal = 0;
 		char *end;
@@ -1371,7 +1410,9 @@ static void test_group_reap_failure_fail_stop(
 struct threaded_execution {
 	const char *self;
 	const char *fixture;
+	const char *fixture_argument;
 	const char *output_path;
+	int64_t timeout_ms;
 	int return_code;
 	struct spawn_posix_result result;
 };
@@ -1384,14 +1425,14 @@ static void *run_threaded_execution(void *argument)
 	char *arguments[] = {
 		(char *)execution->self, "fixture",
 		(char *)(execution->fixture != NULL ? execution->fixture : "tree"),
-		NULL
+		(char *)execution->fixture_argument, NULL
 	};
 
 	execution->return_code = spawn_posix_execute(
 		execution->self, arguments, 0, empty_environment, "/",
 		execution->output_path != NULL ? SPAWN_POSIX_TRUNCATE_FILE : 0,
 		execution->output_path,
-		0, NULL, 1000, &execution->result);
+		0, NULL, execution->timeout_ms, &execution->result);
 	return NULL;
 }
 
@@ -1405,7 +1446,7 @@ static void *run_threaded_termination(void *argument)
 	return NULL;
 }
 
-/* Wait for flushed descendant metadata at a freshly removed fixture path. */
+/* Wait for flushed readiness at a freshly removed fixture path. */
 static void wait_for_fixture_output(const char *path)
 {
 	struct timespec pause = { 0, 10 * 1000 * 1000 };
@@ -1419,7 +1460,7 @@ static void wait_for_fixture_output(const char *path)
 		}
 		(void)nanosleep(&pause, NULL);
 	}
-	require(ready, "publication fixture did not create a descendant");
+	require(ready, "request fixture did not report readiness");
 }
 
 /* Bound recovery, then report adoption so cleanup cannot hide a test leak. */
@@ -1451,7 +1492,7 @@ static void run_threaded_group_publication(
 	const char *pid_path)
 {
 	struct threaded_execution execution = {
-		.self = self, .output_path = pid_path
+		.self = self, .output_path = pid_path, .timeout_ms = 1000
 	};
 	pthread_t execution_thread;
 	pthread_t termination_thread;
@@ -1494,7 +1535,7 @@ static void run_threaded_group_publication(
 	wrapper_owner = -1;
 	require(execution.return_code == 0
 		&& execution.result.kind == SPAWN_POSIX_SIGNALED
-		&& execution.result.signal_number == SIGKILL,
+		&& execution.result.signal_number == SIGTERM,
 		"threaded shutdown missed the unpublished request group");
 }
 
@@ -1546,7 +1587,8 @@ static void run_threaded_reaping(
 	int stall)
 {
 	struct threaded_execution execution = {
-		.self = self, .fixture = "orphan", .output_path = pid_path
+		.self = self, .fixture = "orphan", .output_path = pid_path,
+		.timeout_ms = 1000
 	};
 	pthread_t executor;
 	pthread_t terminator;
@@ -1628,6 +1670,80 @@ static void test_threaded_reaping(const char *self, const char *pid_path)
 		pass(stall ? "stalled shutdown reaping fail-stops within its bound"
 			: "shutdown waits beyond process-group identity retirement");
 	}
+}
+
+/* Drive the shutdown hook after an unlimited request reaches its TERM wait. */
+static void run_threaded_cancellation(struct threaded_execution *execution)
+{
+	pthread_t executor;
+
+	alarm(6);
+	/* fork copies the core cache, but not the kernel's subreaper setting. */
+	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+		"enable cancellation supervisor subreaper");
+	require(pthread_create(&executor, NULL, run_threaded_execution,
+		execution) == 0, "start cancellation executor");
+	wait_for_fixture_output(execution->output_path);
+	spawn_posix_terminate_current();
+	require(pthread_join(executor, NULL) == 0, "join cancellation executor");
+	require(execution->return_code == 0
+		&& execution->result.kind == SPAWN_POSIX_SIGNALED
+		&& execution->result.signal_number == SIGTERM,
+		"cancelled request returned without the SIGTERM result");
+}
+
+/* Isolate the permanently closed fork gate and detect abandoned children. */
+static void test_threaded_cancellation(struct threaded_execution *execution)
+{
+	pid_t supervisor;
+	int status;
+	int recovered_child;
+
+	require(unlink(execution->output_path) == 0 || errno == ENOENT,
+		"reset cancellation readiness file");
+	supervisor = fork();
+	require(supervisor >= 0, "fork cancellation supervisor");
+	if (supervisor == 0) {
+		run_threaded_cancellation(execution);
+		_exit(0);
+	}
+	require(__real_waitpid(supervisor, &status, 0) == supervisor,
+		"wait for cancellation supervisor");
+	recovered_child = recover_adopted_children();
+	require(WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"cancellation supervisor failed");
+	require(!recovered_child, "cancellation left an adopted child");
+}
+
+/* Check exit-status translation and grace without group pidfd signaling. */
+static void test_cancellation(const char *self, const char *pid_path)
+{
+	struct threaded_execution execution = {
+		.self = self, .fixture = "term-exit", .output_path = pid_path,
+		.timeout_ms = -1
+	};
+	char marker[PATH_MAX];
+	int fd;
+
+	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+		"enable cancellation recovery subreaper");
+	execution.fixture_argument = "0";
+	test_threaded_cancellation(&execution);
+	execution.fixture_argument = "37";
+	test_threaded_cancellation(&execution);
+	pass("cooperative cancellation reports SIGTERM for any exit status");
+
+	/* The syscall wrapper rejects pidfd_send_signal with ENOSYS. */
+	require(snprintf(marker, sizeof(marker), "%s.cleanup", pid_path)
+		< (int)sizeof(marker), "construct cancellation marker path");
+	fd = open(marker, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	require(fd >= 0 && close(fd) == 0, "create cancellation marker");
+	execution.fixture = "cancel-tree";
+	execution.fixture_argument = marker;
+	test_threaded_cancellation(&execution);
+	require(access(marker, F_OK) < 0 && errno == ENOENT,
+		"numeric group fallback interrupted descendant cleanup");
+	pass("numeric group fallback preserves descendant cleanup grace");
 }
 
 static void test_timeout_group(
@@ -1767,6 +1883,7 @@ int main(int argc, char *argv[], char *envp[])
 	test_child_signal_dispositions(fifo_path);
 	test_threaded_group_publication(self, pid_path);
 	test_threaded_reaping(self, pid_path);
+	test_cancellation(self, pid_path);
 
 	require(close(inherited_fd) == 0 && close(source_fd) == 0,
 		"close descriptor fixture");
