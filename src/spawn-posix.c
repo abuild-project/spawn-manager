@@ -79,6 +79,8 @@ static int shutdown_requested;
  */
 static int64_t group_kill_deadline;
 static int group_pidfd = -1;
+/* Protected by group_state_lock. The shutdown hook started termination. */
+static int request_cancelled;
 /*
  * Protected by group_state_lock. Unlike the process-group identity this stays
  * set after leader retirement until descendant reaping has also completed.
@@ -770,10 +772,13 @@ static int terminate_group(pid_t pid, int allow_grace, int *leader_reaped)
 			if (reap_observed_leader(pid) < 0)
 				return -1;
 			*leader_reaped = 1;
-			if (reap_group(pid, deadline) == 0)
-				return 0;
-			if (errno != ETIMEDOUT)
+			if (reap_group(pid, deadline) == 0) {
+				/* A member's parent may have left the group. */
+				if (signal_pidfd_group(fd, 0) < 0 && errno == ESRCH)
+					return 0;
+			} else if (errno != ETIMEDOUT) {
 				return -1;
+			}
 		}
 	}
 	while (deadline > 0 && (remaining = remaining_milliseconds(deadline)) > 0)
@@ -856,6 +861,8 @@ void spawn_posix_terminate_current(void)
 	lock_group_state();
 	shutdown_requested = 1;
 	if (active_group > 0 && group_kill_deadline >= 0) {
+		if (group_kill_deadline == 0)
+			request_cancelled = 1;
 		if (group_pidfd < 0)
 			group_pidfd = open_group_pidfd(active_group);
 		started = start_group_termination(1);
@@ -1159,12 +1166,17 @@ cleanup:
 		unlock_group_state();
 		_exit(CONTAINMENT_FAILURE_EXIT);
 	}
+	/* Report cancellation when a TERM handler exits with its own status. */
+	if (request_cancelled && result->kind == SPAWN_POSIX_EXITED)
+		set_result(result, SPAWN_POSIX_SIGNALED, -1, SIGTERM,
+			SPAWN_POSIX_NO_FAILURE, 0);
 	/* All leader and descendant waits precede this shutdown acknowledgement. */
 	if (group_pidfd >= 0) {
 		(void)close(group_pidfd);
 		group_pidfd = -1;
 	}
 	group_kill_deadline = 0;
+	request_cancelled = 0;
 	request_in_progress = 0;
 	unlock_group_state();
 	if (pidfd >= 0)

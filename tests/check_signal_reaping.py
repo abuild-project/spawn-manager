@@ -14,7 +14,7 @@
 
 """Require the actual manager to reap its group before catchable shutdown."""
 
-from contextlib import chdir
+from contextlib import chdir, contextmanager
 import ctypes
 import errno
 import json
@@ -55,6 +55,43 @@ if child == 0:
 ready = Path('ready.json.new')
 ready.write_text(json.dumps([os.getpid(), child]))
 ready.replace('ready.json')
+while True:
+    signal.pause()
+"""
+STUBBORN_LEADER = """
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path('ready.json').touch()
+while True:
+    signal.pause()
+"""
+NON_CHILD_GROUP_MEMBER = """
+# Keep the descendant in the original group under a parent in a new session.
+leader = os.getpid()
+read_end, write_end = os.pipe()
+parent = os.fork()
+if parent == 0:
+    child = os.fork()
+    if child == 0:
+        os.close(read_end)
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        os.write(write_end, b'1')
+        os.close(write_end)
+        while True:
+            signal.pause()
+    os.close(write_end)
+    os.setsid()
+    assert os.read(read_end, 1) == b'1'
+    os.close(read_end)
+    ready = Path('ready.json.new')
+    ready.write_text(json.dumps([leader, os.getpid(), child]))
+    ready.replace('ready.json')
+    _, status = os.waitpid(child, 0)
+    if os.waitstatus_to_exitcode(status) == -signal.SIGKILL:
+        Path('child.killed').touch()
+    while True:
+        signal.pause()
+os.close(read_end)
+os.close(write_end)
 while True:
     signal.pause()
 """
@@ -267,12 +304,13 @@ def check_recovery():
     print("PASS signal fixture: newly adopted recovery children", flush=True)
 
 
-def exercise(executable, version, kind, termination):
-    """Detect orphan zombies independently of the surrounding PID 1 behavior."""
+@contextmanager
+def running_request(executable, version, kind, source):
+    """Start one disposable manager and a request confirmed ready to cancel."""
     with tempfile.TemporaryDirectory(prefix="spawn-reaping-") as temporary:
         directory = Path(temporary)
         worker = directory / "worker.py"
-        worker.write_text(WORKER_IMPORTS + GRACEFUL_WORKER + PROCESS_TREE)
+        worker.write_text(WORKER_IMPORTS + source)
         with (directory / "manager.log").open("wb") as output:
             manager = subprocess.Popen(
                 [str(executable), "8192", "manager.sock"], cwd=directory,
@@ -285,32 +323,73 @@ def exercise(executable, version, kind, termination):
                         manager, "manager socket not ready")
                     connection.sendall(
                         request(kind, version, worker, directory))
-                    ready = directory / "ready.json"
-                    wait_until(ready.is_file, manager, "request not ready")
-                    wait_until((directory / "descendant.ready").is_file,
-                               manager, "SIGTERM-ignoring descendant not ready")
-                    marker = directory / "cleanup.marker"
-                    require(marker.is_file(), "cleanup marker was not created")
-                    members = json.loads(ready.read_text())
-                    require(len(members) == 2, "missing descendant fixture")
-                    for pid in members:
-                        os.kill(pid, 0)
-                    os.kill(manager.pid, termination)
-                    require(manager.wait(timeout=3) == 0,
-                            "catchable shutdown did not complete normally")
-                    require(not marker.exists(),
-                            f"{kind}/{termination.name} interrupted cleanup")
-                adopted = collect_children()
-                require(not adopted,
-                        f"{kind}/{termination.name} left adopted children: "
-                        f"{adopted}")
+                    wait_until((directory / "ready.json").is_file, manager,
+                               "request not ready")
+                    yield directory, manager
             finally:
                 recover(manager)
+
+
+def shutdown(manager, termination):
+    """Check normal manager exit before the harness can rescue any child."""
+    manager.send_signal(termination)
+    require(manager.wait(timeout=3) == 0,
+            "catchable shutdown did not complete normally")
+
+
+def exercise(executable, version, kind, termination):
+    """Detect orphan zombies independently of the surrounding PID 1 behavior."""
+    with running_request(executable, version, kind,
+                         GRACEFUL_WORKER + PROCESS_TREE) as (directory, manager):
+        wait_until((directory / "descendant.ready").is_file,
+                   manager, "SIGTERM-ignoring descendant not ready")
+        marker = directory / "cleanup.marker"
+        require(marker.is_file(), "cleanup marker was not created")
+        members = json.loads((directory / "ready.json").read_text())
+        require(len(members) == 2, "missing descendant fixture")
+        for pid in members:
+            os.kill(pid, 0)
+        shutdown(manager, termination)
+        require(not marker.exists(),
+                f"{kind}/{termination.name} interrupted cleanup")
+        adopted = collect_children()
+        require(not adopted,
+                f"{kind}/{termination.name} left adopted children: {adopted}")
     print(f"PASS signal reaping: {kind}/{termination.name}", flush=True)
 
 
+def check_stubborn_leader(executable, version):
+    """Force the shutdown hook to release the executor's unlimited waitid."""
+    with running_request(executable, version, "exec",
+                         STUBBORN_LEADER) as (_, manager):
+        shutdown(manager, signal.SIGTERM)
+        require(not collect_children(), "manager left its stubborn leader")
+    print("PASS signal reaping: unlimited SIGTERM-ignoring leader", flush=True)
+
+
+def check_non_child_group_member(executable, version):
+    """Require escalation even when the manager has no child left to wait for."""
+    with running_request(executable, version, "exec",
+                         NON_CHILD_GROUP_MEMBER) as (directory, manager):
+        leader, parent, child = json.loads((directory / "ready.json").read_text())
+        require(os.getpgid(parent) == parent and os.getpgid(child) == leader,
+                "fixture must retain the child in its original group")
+        shutdown(manager, signal.SIGTERM)
+
+        # Only the escaped parent can wait for this child. Its receipt precedes
+        # recovery so cleaning up the test cannot hide a missed group signal.
+        receipt = directory / "child.killed"
+        deadline = time.monotonic() + 3
+        while not receipt.is_file():
+            require(time.monotonic() < deadline,
+                    "manager left the non-child group member alive")
+            time.sleep(0.01)
+        os.kill(parent, 0)
+    print("PASS signal reaping: in-group child of escaped parent", flush=True)
+
+
 def main():
-    """Become the nearest fallback reaper and assert it is never needed."""
+    """Own adopted children so tests can detect leaks and recover fixtures."""
     executable = Path(sys.argv[1]).resolve(strict=True)
     version = int(sys.argv[2])
     libc = ctypes.CDLL(None, use_errno=True)
@@ -321,6 +400,8 @@ def main():
     for kind in ("shell", "exec"):
         for termination in (signal.SIGINT, signal.SIGTERM):
             exercise(executable, version, kind, termination)
+    check_stubborn_leader(executable, version)
+    check_non_child_group_member(executable, version)
 
 
 if __name__ == "__main__":

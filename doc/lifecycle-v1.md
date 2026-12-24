@@ -116,10 +116,17 @@ The attached manager signal handler invokes the synchronized C shutdown hook,
 then exits. The hook closes the fork gate and sends `SIGTERM` to the group.
 The manager sends `SIGKILL` to any remaining members when the 100 ms grace
 period expires. This deadline still applies if the leader exits earlier. A
-pidfd lets the executor reap the whole group and finish before the deadline.
+pidfd lets the executor confirm the group is empty after reaping and finish
+before the deadline. Surviving group members receive `SIGKILL` at the deadline
+even when their parent is outside the group.
 Where group pidfd signaling is unavailable, the waitable leader pins the
 numeric group identity until the final signal. All managers receive their
 interrupt before the pool waits for active callers, so grace periods overlap.
+
+When the shutdown hook starts group termination and the leader exits with a
+status, the manager reports `Signaled` with `SIGTERM` if it sends a result.
+A timeout retains `Timed_Out`. A leader already reaped when the hook starts
+retains its result.
 
 The hook waits for the normal executor to acknowledge complete leader and
 descendant reaping. The executor remains the sole `waitpid` owner. A

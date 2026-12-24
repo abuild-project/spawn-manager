@@ -598,32 +598,45 @@ package body Spawn.Pool.Tests is
       is
          task Worker is
             entry Start;
+            entry Outcome (Raised : out Boolean);
+            --  Report whether the request raised after it completed.
+
          end Worker;
 
          task body Worker is
-            Request : Spawn.Protocol.Exec_Request_Type;
+            Request       : Spawn.Protocol.Exec_Request_Type;
+            Report_Failed : Boolean := False;
          begin
             accept Start;
-            if Structured then
-               Request.Executable := To_Unbounded_String ("/bin/bash");
-               Request.Arguments.Append ("-c");
-               Request.Arguments.Append (Script);
-               Request.Directory := To_Unbounded_String
-                 (Full_Name (Directory));
-               Request.Timeout := 5_000;
-               Spawn.Pool.Execute_Checked (Request => Request);
-            else
-               --  Keep the manager's shell as the leader of the worker.
-               Spawn.Pool.Execute
-                 (Command   => "/bin/bash -c '" & Script & "'; :",
-                  Directory => Full_Name (Directory),
-                  Timeout   => 5_000);
-            end if;
-         exception
-            when Spawn.Pool.Command_Failed | Spawn.Pool.Pool_Error => null;
+            begin
+               if Structured then
+                  Request.Executable := To_Unbounded_String ("/bin/bash");
+                  Request.Arguments.Append ("-c");
+                  Request.Arguments.Append (Script);
+                  Request.Directory := To_Unbounded_String
+                    (Full_Name (Directory));
+                  Request.Timeout := 5_000;
+                  Spawn.Pool.Execute_Checked (Request => Request);
+               else
+                  --  Keep the manager's shell as the leader of the worker.
+                  Spawn.Pool.Execute
+                    (Command   => "/bin/bash -c '" & Script & "'; :",
+                     Directory => Full_Name (Directory),
+                     Timeout   => 5_000);
+               end if;
+            exception
+               when Spawn.Pool.Command_Failed | Spawn.Pool.Pool_Error =>
+                  Report_Failed := True;
+            end;
+            accept Outcome (Raised : out Boolean) do
+               Raised := Report_Failed;
+            end Outcome;
          end Worker;
 
-         Deadline : Time;
+         Deadline     : Time;
+         Raised       : Boolean;
+         Request_Kind : constant String :=
+           (if Structured then "structured request" else "shell request");
       begin
          Spawn.Pool.Init (Manager_Path => Manager_Path);
          Worker.Start;
@@ -634,10 +647,13 @@ package body Spawn.Pool.Tests is
          Assert (Condition => Exists (Name => Marker),
                  Message   => "cancellation fixture did not start");
          Spawn.Pool.Cleanup;
+         Worker.Outcome (Raised => Raised);
+         Assert (Condition => Raised,
+                 Message   => "cancelled " & Request_Kind
+                   & " returned success");
          Assert (Condition => not Exists (Name => Marker),
                  Message   => "pool cleanup interrupted SIGTERM handler for "
-                   & (if Structured then "structured request"
-                      else "shell request"));
+                   & Request_Kind);
       exception
          when others =>
             abort Worker;
