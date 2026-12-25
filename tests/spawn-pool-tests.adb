@@ -1719,6 +1719,9 @@ package body Spawn.Pool.Tests is
         (Routine => Protocol_Failure_Poisons_Pool'Access,
          Name    => "Poison pool after protocol failure");
       T.Add_Test_Routine
+        (Routine => Protocol_Transport_Diagnostic'Access,
+         Name    => "Diagnose lost manager");
+      T.Add_Test_Routine
         (Routine => Supervision_Failures_Poison_Pool'Access,
          Name    => "Poison pool after supervision failures");
       T.Add_Test_Routine
@@ -2359,6 +2362,92 @@ package body Spawn.Pool.Tests is
          end if;
          raise;
    end Protocol_Failure_Poisons_Pool;
+
+   -------------------------------------------------------------------------
+
+   procedure Protocol_Transport_Diagnostic
+   is
+      use Ada.Strings.Fixed;
+
+      SIGKILL : constant C.int := 9;
+
+      function C_Kill (Pid, Signal : C.int) return C.int
+        with Import,
+             Convention    => C,
+             External_Name => "kill";
+      --  Terminate the dedicated manager fixture from the setup callback.
+
+      procedure Kill_Manager (Descriptor : GNAT.Expect.Process_Descriptor);
+      --  Lose the manager as the caller is about to send its request.
+
+      procedure Expect_Diagnostic (Detail, Prefix : String);
+      --  Match both APIs against the PID captured by the same fixture.
+
+      Manager_PID : C.int := 0;
+      Request     : Protocol.Exec_Request_Type;
+      Result      : Protocol.Result_Type;
+
+      procedure Kill_Manager (Descriptor : GNAT.Expect.Process_Descriptor)
+      is
+      begin
+         Manager_PID := C.int (GNAT.Expect.Get_Pid (Descriptor));
+         Assert
+           (Condition => C_Kill (Pid => Manager_PID, Signal => SIGKILL) = 0,
+            Message   => "could not terminate the manager fixture");
+      end Kill_Manager;
+
+      procedure Expect_Diagnostic (Detail, Prefix : String)
+      is
+         Pid : constant String
+           := Trim (Manager_PID'Image, Ada.Strings.Both);
+      begin
+         --  The kernel may report the lost peer during send or receive.
+         Assert
+           (Condition => Index (Detail, Prefix) = Detail'First
+              and then
+                (Index (Detail, "phase=SENDING_REQUEST") > 0
+                 or else Index (Detail, "phase=RECEIVING_RESULT") > 0)
+              and then Index (Detail, " manager_pid=" & Pid & " socket=") > 0
+              and then
+                (Index (Detail, "SPAWN.TRANSPORT.PEER_CLOSED: ") > 0
+                 or else
+                   Index (Detail, "SPAWN.TRANSPORT.TRANSPORT_ERROR: ") > 0),
+            Message   => "incomplete diagnostic for manager loss: " & Detail);
+      end Expect_Diagnostic;
+   begin
+      Request.Executable := To_Unbounded_String ("/bin/true");
+      Request.Directory  := To_Unbounded_String ("/");
+      Request.Timeout    := -1;
+
+      Spawn.Pool.Init (Manager_Path => Manager_Path);
+      Result := Spawn.Pool.Execute
+        (Request   => Request,
+         Pid_Setup => Kill_Manager'Access);
+      Assert (Condition => Result.Kind = Protocol.Protocol_Failed,
+              Message   => "manager loss did not fail the transport");
+      Expect_Diagnostic (Detail => To_String (Result.Diagnostic),
+                         Prefix => "manager transport failed phase=");
+      Spawn.Pool.Cleanup;
+
+      Spawn.Pool.Init (Manager_Path => Manager_Path);
+      begin
+         Spawn.Pool.Execute (Command   => "/bin/true",
+                             Pid_Setup => Kill_Manager'Access);
+         Fail (Message => "manager loss did not fail the shell request");
+      exception
+         when E : Spawn.Pool.Command_Failed =>
+            Expect_Diagnostic
+              (Detail => Ada.Exceptions.Exception_Message (X => E),
+               Prefix => "Manager transport failed for command: "
+                 & "'/bin/true' phase=");
+      end;
+      Spawn.Pool.Cleanup;
+
+   exception
+      when others =>
+         Spawn.Pool.Cleanup;
+         raise;
+   end Protocol_Transport_Diagnostic;
 
    -------------------------------------------------------------------------
 
