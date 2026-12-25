@@ -75,10 +75,14 @@ package body Spawn.Pool is
      (Key_Type     => Unbounded_String,
       Element_Type => Socket_Container);
 
+   type Exchange_Phase is
+     (Preparing_Manager, Sending_Request, Receiving_Result, Decoding_Result);
+
    package Lease_Guards is
       type Guard is new Ada.Finalization.Limited_Controlled with record
          Container : Socket_Container;
          Active    : Boolean := False;
+         Phase     : Exchange_Phase := Preparing_Manager;
       end record;
       --  Task-owned manager lease whose finalizer also runs during task abort.
 
@@ -173,6 +177,12 @@ package body Spawn.Pool is
       First_Byte_Timeout_MS : Protocol.Timeout_Milliseconds)
       return Protocol.Result_Type;
    --  Exchange one exact frame, poisoning Lease on transport failure.
+
+   function Transport_Diagnostic
+     (Lease   : Lease_Guard;
+      Failure : Ada.Exceptions.Exception_Occurrence)
+      return String;
+   --  Describe the failed phase, leased manager and original exception.
 
    procedure Reset_And_Release
      (Lease     : in out Lease_Guard;
@@ -509,7 +519,7 @@ package body Spawn.Pool is
                  Result_Timeout (Child_Timeout => Request.Timeout),
                Pid_Setup             => Pid_Setup);
          exception
-            when Spawn.Protocol.Protocol_Error
+            when Failure : Spawn.Protocol.Protocol_Error
                | Spawn.Transport.Extra_Data
                | Spawn.Transport.Peer_Closed
                | Spawn.Transport.Transport_Error
@@ -517,7 +527,9 @@ package body Spawn.Pool is
                return
                  (Kind       => Protocol.Protocol_Failed,
                   Diagnostic => To_Unbounded_String
-                    ("manager transport failed"));
+                    ("manager transport failed "
+                     & Transport_Diagnostic (Lease   => Lease,
+                                             Failure => Failure)));
          end;
          if Poisons_Pool (Result => Result) then
             return Result;
@@ -574,13 +586,15 @@ package body Spawn.Pool is
                  Result_Timeout (Child_Timeout => Request.Timeout),
                Pid_Setup             => Pid_Setup);
          exception
-            when Spawn.Protocol.Protocol_Error
+            when Failure : Spawn.Protocol.Protocol_Error
                | Spawn.Transport.Extra_Data
                | Spawn.Transport.Peer_Closed
                | Spawn.Transport.Transport_Error
                | Spawn.Transport.Transport_Timeout =>
                raise Command_Failed with
-                 "Manager transport failed for command: '" & Command & "'";
+                 "Manager transport failed for command: '" & Command & "' "
+                 & Transport_Diagnostic (Lease   => Lease,
+                                         Failure => Failure);
          end;
 
          if Poisons_Pool (Result => Result) then
@@ -1016,9 +1030,11 @@ package body Spawn.Pool is
       Pool_Log (Msg => "Sending request using socket "
          & To_String (Lease.Container.Socket_Address));
 
+      Lease.Phase := Sending_Request;
       Spawn.Transport.Send_Frame
         (Descriptor => Lease.Container.Socket.Get_Socket,
          Data       => Request);
+      Lease.Phase := Receiving_Result;
       declare
          Response : constant Ada.Streams.Stream_Element_Array
            := Spawn.Transport.Receive_Frame
@@ -1026,6 +1042,7 @@ package body Spawn.Pool is
               Active_Bound          => Positive (Cmd_Buffer_Size),
               First_Byte_Timeout_MS => First_Byte_Timeout_MS);
       begin
+         Lease.Phase := Decoding_Result;
          Spawn.Protocol.Decode_Result
            (Data         => Response,
             Active_Bound => Positive (Cmd_Buffer_Size),
@@ -1059,6 +1076,31 @@ package body Spawn.Pool is
          end if;
          raise;
    end Send_Receive;
+
+   -------------------------------------------------------------------------
+
+   function Transport_Diagnostic
+     (Lease   : Lease_Guard;
+      Failure : Ada.Exceptions.Exception_Occurrence)
+      return String
+   is
+      use Ada.Exceptions;
+      use Ada.Strings.Fixed;
+
+      --  Abandoning a lease leaves its task-local descriptor copy intact.
+      Address : constant String := To_String (Lease.Container.Socket_Address);
+      Manager : constant String :=
+        (if Address'Length = 0 then ""
+         else " manager_pid="
+           & Trim (GNAT.Expect.Get_Pid (Lease.Container.Pid)'Image,
+                   Ada.Strings.Both)
+           & " socket=" & Address);
+      Detail  : constant String := Exception_Message (Failure);
+   begin
+      return "phase=" & Lease.Phase'Image & Manager & ": "
+        & Exception_Name (Failure)
+        & (if Detail'Length = 0 then "" else ": " & Detail);
+   end Transport_Diagnostic;
 
    -------------------------------------------------------------------------
 
