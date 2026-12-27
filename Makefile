@@ -8,7 +8,7 @@ POSIX_TEST = $(OBJDIR)/spawn_posix_tests
 POSIX_TEST_LDFLAGS = -Wl,--wrap=kill -Wl,--wrap=opendir \
 	-Wl,--wrap=readdir \
 	-Wl,--wrap=fork -Wl,--wrap=setpgid -Wl,--wrap=syscall \
-	-Wl,--wrap=waitpid -pthread
+	-Wl,--wrap=waitpid -Wl,--wrap=clock_gettime -pthread
 PROTOCOL_FAILURE_MANAGER = $(OBJDIR)/protocol_failure_manager
 
 VERSION_SPEC := src/spawn-version.ads
