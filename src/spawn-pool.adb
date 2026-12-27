@@ -35,6 +35,7 @@ with Ada.Finalization;
 with Interfaces;
 with Interfaces.C;
 with Interfaces.C.Strings;
+with System;
 
 with GNAT.OS_Lib;
 
@@ -120,6 +121,12 @@ package body Spawn.Pool is
      (Child_Timeout : Protocol.Timeout_Milliseconds)
       return Protocol.Timeout_Milliseconds;
    --  Bound the first result byte after a finite child deadline.
+
+   procedure Log_Manager_Output
+     (Descriptor : GNAT.Expect.Process_Descriptor'Class;
+      Str        : String;
+      User_Data  : System.Address);
+   --  Forward manager stdout and stderr to the configured reporter.
 
    protected Sockets
    is
@@ -249,8 +256,22 @@ package body Spawn.Pool is
 
       procedure Dispose_Manager (Manager : in out Socket_Container)
       is
-         Match : GNAT.Expect.Expect_Match := 0;
+         Match  : GNAT.Expect.Expect_Match := 0;
+         Pid    : constant GNAT.Expect.Process_Id
+           := GNAT.Expect.Get_Pid (Manager.Pid);
+         Status : Integer;
       begin
+         begin
+            GNAT.Expect.Add_Filter (Descriptor => Manager.Pid,
+                                    Filter     => Log_Manager_Output'Access);
+         exception
+            when E : others =>
+               Cleanup_Log
+                 (Msg => "Unable to capture manager output "
+                    & To_String (Manager.Socket_Address) & ": "
+                    & Ada.Exceptions.Exception_Message (X => E));
+         end;
+
          begin
             GNAT.Expect.Expect
               (Descriptor => Manager.Pid,
@@ -276,7 +297,13 @@ package body Spawn.Pool is
          end if;
 
          begin
-            GNAT.Expect.Close (Descriptor => Manager.Pid);
+            GNAT.Expect.Close (Descriptor => Manager.Pid,
+                               Status     => Status);
+            Cleanup_Log
+              (Msg => (if Status = 0 then "" else Manager_Diagnostic_Prefix)
+                 & "Manager " & To_String (Manager.Socket_Address)
+                 & " pid" & Pid'Image & " wait_status="
+                 & Ada.Strings.Fixed.Trim (Status'Image, Ada.Strings.Both));
          exception
             when E : others =>
                Cleanup_Log
@@ -780,7 +807,8 @@ package body Spawn.Pool is
               (Descriptor  => Pid,
                Command     => Manager_Path,
                Args        => Arguments.all,
-               Buffer_Size => 0);
+               Buffer_Size => 0,
+               Err_To_Out  => True);
             Started := True;
             Pool_Log (Msg => "Forked manager " & Address);
          exception
@@ -907,6 +935,31 @@ package body Spawn.Pool is
          Pool_Log (Msg => "Error logging file contents '"
             & Filename & "': " & Ada.Exceptions.Exception_Message (X => E));
    end Log_A_File;
+
+   -------------------------------------------------------------------------
+
+   procedure Log_Manager_Output
+     (Descriptor : GNAT.Expect.Process_Descriptor'Class;
+      Str        : String;
+      User_Data  : System.Address)
+   is
+      pragma Unreferenced (User_Data);
+
+      Last : constant Natural :=
+        (if Str'Length > 0 and then Str (Str'Last) = ASCII.LF
+         then Str'Last - 1
+         else Str'Last);
+   begin
+      if Pool_Log /= null and then Last >= Str'First then
+         Pool_Log (Msg => Manager_Diagnostic_Prefix & "Manager pid"
+                   & GNAT.Expect.Get_Pid (Descriptor)'Image & " output: "
+                   & Str (Str'First .. Last));
+      end if;
+   exception
+      when others =>
+         --  A diagnostic callback must not break manager reaping.
+         null;
+   end Log_Manager_Output;
 
    -------------------------------------------------------------------------
 

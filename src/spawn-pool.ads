@@ -50,6 +50,9 @@ package Spawn.Pool is
 
    type Log_Procedure is access procedure (Msg : String);
 
+   Manager_Diagnostic_Prefix : constant String := "Manager diagnostic: ";
+   --  Marks manager output and nonzero wait statuses for the log recipient.
+
    procedure No_Log (Msg : String) is null;
    --  Discard one optional pool diagnostic.
 
