@@ -588,7 +588,9 @@ package body Spawn.Pool.Tests is
       Marker    : constant String := Directory & "/marker";
       Script    : constant String :=
         "trap ""/bin/sleep 0.03; /bin/rm marker; exit 0"" TERM; "
-        & ": > marker; /bin/sleep 30";
+        & ": > marker; /bin/sleep 30 & wait";
+      --  A signal between fork and exec does not stop a foreground sleep.
+      --  Waiting for a background one lets bash run the trap at once.
       Created   : Boolean := False;
 
       procedure Check_Cancellation (Structured : Boolean);
