@@ -33,6 +33,9 @@ package Spawn.Transport.Tests is
    procedure Completion_Timeout;
    --  Verify the deadline starts with the first byte and bounds all others.
 
+   procedure Diagnostic_Deadline;
+   --  Verify output and output EOF preserve the first result deadline.
+
    procedure Extra_Data_Is_Rejected;
    --  Verify bytes queued beyond one frame are rejected.
 

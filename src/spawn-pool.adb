@@ -60,6 +60,10 @@ package body Spawn.Pool is
    Addr_Base : constant String := "m-";
    Pool_Base : constant String := ".sp-";
 
+   --  Allow the leader and group to be reaped before the first result byte.
+   --  Keep in sync with REAP_LIMIT_MS in spawn-posix.c.
+   Reap_Allowance_MS : constant Interfaces.Integer_64 := 600_000;
+
    function C_Chmod (Path : CS.chars_ptr; Mode : C.unsigned) return C.int
      with Import,
           Convention    => C,
@@ -1055,18 +1059,19 @@ package body Spawn.Pool is
      (Child_Timeout : Protocol.Timeout_Milliseconds)
       return Protocol.Timeout_Milliseconds
    is
+      Reply_Allowance : constant Interfaces.Integer_64
+        := Reap_Allowance_MS
+          + Interfaces.Integer_64
+            (Spawn.Transport.Frame_Completion_Timeout_MS);
    begin
       if Child_Timeout = -1 then
          return -1;
       elsif Child_Timeout
-        > Protocol.Timeout_Milliseconds'Last
-          - Interfaces.Integer_64
-            (Spawn.Transport.Frame_Completion_Timeout_MS)
+        > Protocol.Timeout_Milliseconds'Last - Reply_Allowance
       then
          return Protocol.Timeout_Milliseconds'Last;
       else
-         return Child_Timeout + Interfaces.Integer_64
-           (Spawn.Transport.Frame_Completion_Timeout_MS);
+         return Child_Timeout + Reply_Allowance;
       end if;
    end Result_Timeout;
 
@@ -1078,7 +1083,53 @@ package body Spawn.Pool is
       First_Byte_Timeout_MS : Protocol.Timeout_Milliseconds)
       return Protocol.Result_Type
    is
-      Result : Protocol.Result_Type;
+      Result    : Protocol.Result_Type;
+      Output_FD : C.int := -1;
+      Line      : String (1 .. 4_096);
+      Used      : Natural := 0;
+
+      procedure Finish_Diagnostics;
+      --  Drain queued output before returning or relinquishing the lease.
+
+      procedure Flush_Output;
+      --  Forward the current diagnostic line, including an unterminated tail.
+
+      procedure Report (Output : String);
+      --  Assemble diagnostic lines across pipe reads, bounding each line.
+
+      procedure Finish_Diagnostics
+      is
+      begin
+         Spawn.Transport.Drain_Diagnostics
+           (Descriptor => Output_FD, Report => Report'Access);
+         Flush_Output;
+      end Finish_Diagnostics;
+
+      procedure Flush_Output
+      is
+      begin
+         if Used > 0 then
+            Log_Manager_Output
+              (Descriptor => Lease.Container.Pid,
+               Str        => Line (1 .. Used),
+               User_Data  => System.Null_Address);
+            Used := 0;
+         end if;
+      end Flush_Output;
+
+      procedure Report (Output : String)
+      is
+      begin
+         for Character_Value of Output loop
+            if Character_Value = ASCII.LF then
+               Flush_Output;
+            elsif Used < Line'Length then
+               Used := Used + 1;
+               Line (Used) := Character_Value;
+            end if;
+         end loop;
+      end Report;
+
    begin
       Pool_Log (Msg => "Sending request using socket "
          & To_String (Lease.Container.Socket_Address));
@@ -1088,12 +1139,15 @@ package body Spawn.Pool is
         (Descriptor => Lease.Container.Socket.Get_Socket,
          Data       => Request);
       Lease.Phase := Receiving_Result;
+      Output_FD := C.int (GNAT.Expect.Get_Output_Fd (Lease.Container.Pid));
       declare
          Response : constant Ada.Streams.Stream_Element_Array
            := Spawn.Transport.Receive_Frame
              (Descriptor            => Lease.Container.Socket.Get_Socket,
               Active_Bound          => Positive (Cmd_Buffer_Size),
-              First_Byte_Timeout_MS => First_Byte_Timeout_MS);
+              First_Byte_Timeout_MS => First_Byte_Timeout_MS,
+              Diagnostic_FD         => Output_FD,
+              Report                => Report'Access);
       begin
          Lease.Phase := Decoding_Result;
          Spawn.Protocol.Decode_Result
@@ -1101,12 +1155,14 @@ package body Spawn.Pool is
             Active_Bound => Positive (Cmd_Buffer_Size),
             Result       => Result);
       end;
+      Finish_Diagnostics;
       return Result;
 
    exception
       when others =>
          if Lease.Active then
             begin
+               Finish_Diagnostics;
                Log_A_File
                  (Filename => To_String
                     (Lease.Container.Socket_Address & ".log"));

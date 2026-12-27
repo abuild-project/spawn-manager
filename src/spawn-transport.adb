@@ -38,6 +38,7 @@ package body Spawn.Transport is
    use type Ada.Streams.Stream_Element_Offset;
    use type C.int;
    use type C.long;
+   use type C.short;
    use type Interfaces.Integer_64;
    use type Interfaces.Unsigned_16;
 
@@ -48,6 +49,10 @@ package body Spawn.Transport is
    end record
      with Convention => C;
 
+   type Poll_Pair_Type is array (Positive range 1 .. 2) of
+     aliased Poll_Item_Type
+     with Convention => C;
+
    function C_Poll
      (Items   : access Poll_Item_Type;
       Count   : C.unsigned_long;
@@ -56,7 +61,7 @@ package body Spawn.Transport is
      with Import,
           Convention    => C,
           External_Name => "poll";
-   --  Wait on the one nonblocking control descriptor without blocking Ada.
+   --  Wait for I/O on the control descriptor and optional diagnostic pipe.
 
    function C_Fcntl
      (Descriptor : C.int;
@@ -106,6 +111,11 @@ package body Spawn.Transport is
    procedure Raise_OS_Error (Operation : String);
    --  Raise Transport_Error with the current errno diagnostic.
 
+   procedure Read_Diagnostic
+     (Descriptor : in out C.int;
+      Report     : not null access procedure (Output : String));
+   --  Read one ready chunk. Disable the descriptor after EOF or a read error.
+
    procedure Read_Exact
      (Descriptor          :     C.int;
       Data                : in out Ada.Streams.Stream_Element_Array;
@@ -113,7 +123,9 @@ package body Spawn.Transport is
       Started             : in out Boolean;
       First_Deadline      :     Deadline_Type;
       Completion_Deadline : in out Deadline_Type;
-      Completion_MS       :     Positive);
+      Completion_MS       :     Positive;
+      Diagnostic_FD       :     access C.int := null;
+      Report              :     access procedure (Output : String) := null);
    --  Fill Data from Next through Data'Last without resetting deadlines.
 
    procedure Reject_Extra_Data (Descriptor : C.int);
@@ -123,10 +135,32 @@ package body Spawn.Transport is
    --  Return the rounded-up poll timeout for Deadline.
 
    procedure Wait_Ready
+     (Descriptor    : C.int;
+      Events        : Integer;
+      Deadline      : Deadline_Type;
+      Diagnostic_FD : access C.int := null;
+      Report        : access procedure (Output : String) := null);
+   --  Wait for socket progress, forwarding optional diagnostics on the way.
+
+   procedure Drain_Diagnostics
      (Descriptor : C.int;
-      Events     : Integer;
-      Deadline   : Deadline_Type);
-   --  Wait until poll reports Events, closure or an error.
+      Report     : not null access procedure (Output : String))
+   is
+      Item : aliased Poll_Item_Type
+        := (Descriptor => Descriptor,
+            Events     => C.short (Anet.Constants.Sys.POLLIN),
+            Returned   => 0);
+   begin
+      for Chunk in 1 .. 16 loop
+         exit when Item.Descriptor < 0
+           or else C_Poll (Items => Item'Access, Count => 1, Timeout => 0) <= 0
+           or else not Has_Event (Returned => Item.Returned,
+                                  Event    => Anet.Constants.Sys.POLLIN);
+         Read_Diagnostic (Descriptor => Item.Descriptor, Report => Report);
+      end loop;
+   end Drain_Diagnostics;
+
+   -------------------------------------------------------------------------
 
    function Has_Event (Returned : C.short; Event : Integer) return Boolean
    is
@@ -163,6 +197,28 @@ package body Spawn.Transport is
 
    -------------------------------------------------------------------------
 
+   procedure Read_Diagnostic
+     (Descriptor : in out C.int;
+      Report     : not null access procedure (Output : String))
+   is
+      Buffer : String (1 .. 512);
+      Count  : constant Integer := GNAT.OS_Lib.Read
+        (FD => GNAT.OS_Lib.File_Descriptor (Descriptor),
+         A  => Buffer'Address,
+         N  => Buffer'Length);
+   begin
+      if Count > 0 then
+         Report (Output => Buffer (1 .. Count));
+      elsif Count = 0 or else
+        (GNAT.OS_Lib.Errno /= Anet.Constants.Sys.EINTR
+         and then GNAT.OS_Lib.Errno /= Anet.Constants.Sys.EAGAIN)
+      then
+         Descriptor := -1;
+      end if;
+   end Read_Diagnostic;
+
+   -------------------------------------------------------------------------
+
    procedure Read_Exact
      (Descriptor          :     C.int;
       Data                : in out Ada.Streams.Stream_Element_Array;
@@ -170,16 +226,20 @@ package body Spawn.Transport is
       Started             : in out Boolean;
       First_Deadline      :     Deadline_Type;
       Completion_Deadline : in out Deadline_Type;
-      Completion_MS       :     Positive)
+      Completion_MS       :     Positive;
+      Diagnostic_FD       :     access C.int := null;
+      Report              :     access procedure (Output : String) := null)
    is
       Received : C.long;
    begin
       while Next <= Data'Last loop
          Wait_Ready
-           (Descriptor => Descriptor,
-            Events     => Anet.Constants.Sys.POLLIN,
-            Deadline   =>
-              (if Started then Completion_Deadline else First_Deadline));
+           (Descriptor    => Descriptor,
+            Events        => Anet.Constants.Sys.POLLIN,
+            Deadline      =>
+              (if Started then Completion_Deadline else First_Deadline),
+            Diagnostic_FD => (if Started then null else Diagnostic_FD),
+            Report        => Report);
          Received := C_Recv
            (Descriptor => Descriptor,
             Buffer     => Data (Next)'Address,
@@ -209,10 +269,12 @@ package body Spawn.Transport is
       Active_Bound          : Positive;
       First_Byte_Timeout_MS : Interfaces.Integer_64
         := Interfaces.Integer_64 (-1);
-      Completion_Timeout_MS : Positive := Frame_Completion_Timeout_MS)
+      Completion_Timeout_MS : Positive := Frame_Completion_Timeout_MS;
+      Diagnostic_FD         : C.int := Interfaces.C.int (-1);
+      Report                : access procedure (Output : String) := null)
       return Ada.Streams.Stream_Element_Array
    is
-      Header_Data : Ada.Streams.Stream_Element_Array
+      Header_Data         : Ada.Streams.Stream_Element_Array
         (1 .. Spawn.Protocol.Header_Size) := (others => 0);
       Header              : Spawn.Protocol.Header_Type;
       Next                : Ada.Streams.Stream_Element_Offset := 1;
@@ -222,6 +284,7 @@ package body Spawn.Transport is
       Completion_Deadline : Deadline_Type
         := (Started    => Ada.Real_Time.Time_First,
             Timeout_MS => Interfaces.Integer_64 (-1));
+      Output_FD           : aliased C.int := Diagnostic_FD;
    begin
       Read_Exact
         (Descriptor          => Descriptor,
@@ -230,7 +293,9 @@ package body Spawn.Transport is
          Started             => Started,
          First_Deadline      => First_Deadline,
          Completion_Deadline => Completion_Deadline,
-         Completion_MS       => Completion_Timeout_MS);
+         Completion_MS       => Completion_Timeout_MS,
+         Diagnostic_FD       => Output_FD'Access,
+         Report              => Report);
       Spawn.Protocol.Decode_Header
         (Data         => Header_Data,
          Active_Bound => Active_Bound,
@@ -419,26 +484,34 @@ package body Spawn.Transport is
    -------------------------------------------------------------------------
 
    procedure Wait_Ready
-     (Descriptor : C.int;
-      Events     : Integer;
-      Deadline   : Deadline_Type)
+     (Descriptor    : C.int;
+      Events        : Integer;
+      Deadline      : Deadline_Type;
+      Diagnostic_FD : access C.int := null;
+      Report        : access procedure (Output : String) := null)
    is
-      Item : aliased Poll_Item_Type
-        := (Descriptor => Descriptor,
-            Events     => C.short (Events),
-            Returned   => 0);
+      Items : Poll_Pair_Type :=
+        (1 => (Descriptor => Descriptor,
+               Events     => C.short (Events),
+               Returned   => 0),
+         2 => (Descriptor =>
+                 (if Diagnostic_FD /= null and then Report /= null
+                  then Diagnostic_FD.all else -1),
+               Events     => C.short (Anet.Constants.Sys.POLLIN),
+               Returned   => 0));
       Result  : C.int;
       Timeout : C.int;
    begin
       loop
-         Item.Returned := 0;
+         Items (1).Returned := 0;
+         Items (2).Returned := 0;
          Timeout := Remaining_Timeout (Deadline => Deadline);
          if Timeout = 0 then
             raise Transport_Timeout with "frame transport timed out";
          end if;
          Result := C_Poll
-           (Items   => Item'Access,
-            Count   => 1,
+           (Items   => Items (1)'Access,
+            Count   => (if Items (2).Descriptor >= 0 then 2 else 1),
             Timeout => Timeout);
          if Result = 0 then
             null;
@@ -451,22 +524,28 @@ package body Spawn.Transport is
          elsif Remaining_Timeout (Deadline => Deadline) = 0 then
             raise Transport_Timeout with "frame transport timed out";
          elsif Has_Event
-           (Returned => Item.Returned,
+           (Returned => Items (1).Returned,
             Event    => Anet.Constants.Sys.POLLNVAL)
          then
             raise Transport_Error with "poll reported an invalid descriptor";
-         elsif Has_Event (Returned => Item.Returned, Event => Events)
+         elsif Has_Event (Returned => Items (1).Returned, Event => Events)
            or else Has_Event
-             (Returned => Item.Returned,
+             (Returned => Items (1).Returned,
               Event    => Anet.Constants.Sys.POLLERR)
            or else Has_Event
-             (Returned => Item.Returned,
+             (Returned => Items (1).Returned,
               Event    => Anet.Constants.Sys.POLLHUP)
          then
             --  The following send or receive owns classification of closure
             --  and the exact errno; poll only establishes nonblocking
             --  progress.
             return;
+         elsif Items (2).Returned /= 0 then
+            --  Drain readable bytes at hangup, then stop polling on EOF.
+            --  The original deadline also bounds each diagnostic iteration.
+            Read_Diagnostic (Descriptor => Items (2).Descriptor,
+                             Report     => Report);
+            Diagnostic_FD.all := Items (2).Descriptor;
          end if;
       end loop;
    end Wait_Ready;

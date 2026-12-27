@@ -9,6 +9,7 @@
  * any later version.
  */
 
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -16,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 static void fail(const char *operation)
@@ -58,17 +60,50 @@ static uint32_t decode_u32(const unsigned char *data)
 		| (uint32_t)data[2] << 8 | data[3];
 }
 
+/* Require live logging, then delay the finite reply beyond the old budget. */
+static void report_slow_reap(void)
+{
+	const char *ack = getenv("SPAWN_TEST_LOG_ACK");
+	const struct timespec pause = { 0, 50 * 1000 * 1000 };
+	struct timespec reply_delay = { 6, 0 };
+
+	if (ack == NULL)
+		exit(5);
+	fputs("Spawn Manager reap_group waiting elapsed_ms=1000\n", stderr);
+	for (int line = 1; line <= 24; ++line)
+		fprintf(stderr,
+			"reap detail %d more diagnostic output\n", line);
+	fputs("reap fixture ready\n", stderr);
+	for (int attempt = 0; access(ack, F_OK) < 0; ++attempt) {
+		if (attempt == 100)
+			exit(6);
+		(void)nanosleep(&pause, NULL);
+	}
+	fputs("Spawn Manager reap_group complete elapsed_ms=6000\n", stderr);
+	if (close(STDOUT_FILENO) < 0 || close(STDERR_FILENO) < 0)
+		exit(7);
+	/* The request timeout plus the former five-second allowance expires. */
+	while (nanosleep(&reply_delay, &reply_delay) < 0)
+		if (errno != EINTR)
+			fail("delay finite reply");
+}
+
+/* Serve one synthetic result or a controlled transport failure. */
 int main(int argc, char *argv[])
 {
 	/*
 	 * Independent complete V2 result frames: 12-byte big-endian header,
-	 * followed by either kind 5 plus one string or kind 3 plus stage,
-	 * errno and one string. The environment selects the latter frame's two
-	 * stage bytes; the Ada decoder constants are not reused here.
+	 * followed by the result kind and its payload. The environment selects
+	 * the supervision stage, a successful slow reap, or a manager exit
+	 * without a complete reply.
 	 */
 	static const unsigned char protocol_failure_result[] = {
 		'S', 'P', 'W', 'N', 0, 2, 0, 3, 0, 0, 0, 9,
 		5, 0, 0, 0, 4, 's', 't', 'o', 'p'
+	};
+	static const unsigned char exited_result[] = {
+		'S', 'P', 'W', 'N', 0, 2, 0, 3, 0, 0, 0, 5,
+		0, 0, 0, 0, 0
 	};
 	unsigned char supervision_failure_result[] = {
 		'S', 'P', 'W', 'N', 0, 2, 0, 3, 0, 0, 0, 22,
@@ -79,6 +114,8 @@ int main(int argc, char *argv[])
 	unsigned char *payload;
 	const unsigned char *result = protocol_failure_result;
 	const char *stage_text = getenv("SPAWN_TEST_SUPERVISION_STAGE");
+	const int slow_reap = stage_text != NULL
+		&& strcmp(stage_text, "slow-reap") == 0;
 	size_t result_length = sizeof(protocol_failure_result);
 	struct sockaddr_un address = { .sun_family = AF_UNIX };
 	uint32_t payload_length;
@@ -87,7 +124,12 @@ int main(int argc, char *argv[])
 
 	if (argc != 3)
 		return 2;
-	if (stage_text != NULL) {
+	if (stage_text != NULL && strcmp(stage_text, "fail-stop") == 0) {
+		result_length = 0;
+	} else if (slow_reap) {
+		result = exited_result;
+		result_length = sizeof(exited_result);
+	} else if (stage_text != NULL) {
 		char *end;
 		long stage;
 
@@ -123,6 +165,17 @@ int main(int argc, char *argv[])
 		fail("malloc");
 	read_exact(connection, payload, payload_length);
 	free(payload);
+
+	if (result_length == 0) {
+		/* Stop live diagnostic reads by starting a frame before logging. */
+		write_exact(connection, exited_result, 1);
+		fprintf(stderr,
+			"Spawn Manager fail-stop point=reap_group errno=%d exit_status=125\n",
+			ETIMEDOUT);
+		return 125;
+	}
+	if (slow_reap)
+		report_slow_reap();
 
 	write_exact(connection, result, result_length);
 	if (close(connection) < 0 || close(listener) < 0)
