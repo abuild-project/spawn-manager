@@ -67,8 +67,8 @@ static int fail_close_range_once;
 static int fail_pidfd_open_once;
 static int fail_waitpid_once;
 static int fail_group_reap_once;
-/* Only the thread that requests shutdown may consume this clock failure. */
-static _Thread_local int fail_clock_once;
+/* Fail this monotonic clock read of the current thread, counted from one. */
+static _Thread_local int fail_clock_read;
 static enum group_reap_observation reap_observation;
 static int group_reap_elapsed_ms;
 static int group_reap_old_limit_checks;
@@ -303,8 +303,8 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time)
 {
 	int result;
 
-	if (clock == CLOCK_MONOTONIC && fail_clock_once) {
-		fail_clock_once = 0;
+	if (clock == CLOCK_MONOTONIC && fail_clock_read > 0
+	    && --fail_clock_read == 0) {
 		errno = EIO;
 		return -1;
 	}
@@ -2195,11 +2195,16 @@ static void test_pidfd_cancellation(const char *self, const char *pid_path)
 	pass("pidfd escalation never signals the reaped leader PID");
 }
 
-/* Keep the clock error although the group pidfd probe would set ENOSYS. */
-static void test_shutdown_clock_failure(const char *self, const char *pid_path)
+/* Prove a failed clock is reported as such and not as an expired limit. */
+static void test_clock_failure(
+	const char *self,
+	const char *pid_path,
+	int shutdown,
+	int failing_read)
 {
 	struct threaded_execution execution = {
-		.self = self, .output_path = pid_path, .timeout_ms = -1
+		.self = self, .fixture = shutdown ? "tree" : "orphan",
+		.output_path = pid_path, .timeout_ms = -1
 	};
 	int diagnostic_pipe[2];
 	pid_t supervisor;
@@ -2223,11 +2228,22 @@ static void test_shutdown_clock_failure(const char *self, const char *pid_path)
 		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
 			"redirect clock diagnostic");
 		(void)close(diagnostic_pipe[1]);
-		require(pthread_create(&executor, NULL, run_threaded_execution,
-			&execution) == 0, "start clock-failure executor");
-		wait_for_fixture_output(pid_path);
-		fail_clock_once = 1;
-		spawn_posix_terminate_current();
+		if (shutdown) {
+			require(pthread_create(&executor, NULL,
+				run_threaded_execution, &execution) == 0,
+				"start clock-failure executor");
+			wait_for_fixture_output(pid_path);
+			fail_clock_read = failing_read;
+			spawn_posix_terminate_current();
+		} else {
+			require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+				"enable clock-failure supervisor subreaper");
+			wrapper_owner = getpid();
+			/* Keep the group pending at the failing clock read. */
+			extra_group_zeros = 2;
+			fail_clock_read = failing_read;
+			(void)run_threaded_execution(&execution);
+		}
 		_exit(96);
 	}
 	require(close(diagnostic_pipe[1]) == 0,
@@ -2246,11 +2262,11 @@ static void test_shutdown_clock_failure(const char *self, const char *pid_path)
 		&& WEXITSTATUS(status) == CONTAINMENT_EXIT_STATUS,
 		"clock failure did not fail-stop supervisor");
 	require(snprintf(expected, sizeof(expected),
-		"point=shutdown_reap_clock errno=%d exit_status=125\n", EIO) > 0,
+		"point=%s errno=%d exit_status=125\n",
+		shutdown ? "shutdown_reap_clock" : "reap_clock", EIO) > 0,
 		"format injected clock diagnostic");
 	require(strstr(diagnostic, expected) != NULL,
 		"fail-stop diagnostic lost the clock errno");
-	pass("shutdown clock failure keeps its errno");
 }
 
 static void test_timeout_group(
@@ -2430,7 +2446,14 @@ int main(int argc, char *argv[], char *envp[])
 	test_threaded_reaping(self, pid_path);
 	test_cancellation(self, pid_path);
 	test_pidfd_cancellation(self, pid_path);
-	test_shutdown_clock_failure(self, pid_path);
+	/* Shutdown reads at entry, for the grace and for both deadlines. */
+	test_clock_failure(self, pid_path, 1, 1);
+	test_clock_failure(self, pid_path, 1, 4);
+	pass("shutdown clock failure keeps its errno");
+	/* The request start is read first, then the reap start and its age. */
+	test_clock_failure(self, pid_path, 0, 2);
+	test_clock_failure(self, pid_path, 0, 3);
+	pass("reap clock failure keeps its errno");
 
 	require(close(inherited_fd) == 0 && close(source_fd) == 0,
 		"close descriptor fixture");

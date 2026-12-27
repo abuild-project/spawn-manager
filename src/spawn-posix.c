@@ -706,12 +706,12 @@ static int reap_group(pid_t group, int64_t deadline)
 	}
 }
 
-/* Read elapsed monotonic time or report an unavailable clock. */
+/* Return elapsed monotonic time, or -1 with errno from the failed clock. */
 static int64_t reap_elapsed_ms(int64_t started)
 {
 	int64_t now = monotonic_milliseconds();
 
-	return started < 0 || now < started ? -1 : now - started;
+	return now < 0 ? -1 : now - started;
 }
 
 /* Report time spent in a slow reap without changing the request result. */
@@ -835,6 +835,10 @@ static int reap_request(
 	int expired = 0;
 	int warned = 0;
 
+	if (started < 0) {
+		*failure_point = "reap_clock";
+		return -1;
+	}
 	for (;;) {
 		int finished = reap_exited(pid, leader_reaped, failure_point);
 		int64_t elapsed;
@@ -846,6 +850,11 @@ static int reap_request(
 			if (warned || elapsed >= REAP_WARNING_MS)
 				log_reap_duration("complete", elapsed);
 			return 0;
+		}
+		/* A failed clock is not an expired limit; keep its errno. */
+		if (elapsed < 0) {
+			*failure_point = "reap_clock";
+			return -1;
 		}
 		if (expired) {
 			log_reap_duration("timeout", elapsed);
@@ -862,7 +871,7 @@ static int reap_request(
 		 * The last wait result may be stale when the limit is checked.
 		 * Drain again without a pause before giving up.
 		 */
-		expired = elapsed < 0 || elapsed >= REAP_LIMIT_MS;
+		expired = elapsed >= REAP_LIMIT_MS;
 		if (!expired)
 			(void)nanosleep(&pause, NULL);
 	}
@@ -1025,6 +1034,7 @@ static void wait_for_request_reaping(int64_t started)
 		? INT64_MAX : started + SHUTDOWN_REAP_WAIT_MS;
 
 	for (;;) {
+		int64_t now;
 		int pending;
 		int pause = POLL_SLICE_MS;
 		int escalated = 0;
@@ -1046,7 +1056,10 @@ static void wait_for_request_reaping(int64_t started)
 			fail_stop_request("signal_group_sigkill", errno);
 		if (!pending)
 			return;
-		if (remaining_milliseconds(deadline) == 0)
+		now = monotonic_milliseconds();
+		if (now < 0)
+			fail_stop_request("shutdown_reap_clock", errno);
+		if (now >= deadline)
 			fail_stop_request("wait_for_request_reaping", ETIMEDOUT);
 		(void)poll(NULL, 0, pause);
 	}
