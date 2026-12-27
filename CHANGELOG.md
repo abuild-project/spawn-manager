@@ -16,6 +16,8 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-27
+
 ### Fixed
 
 - Transport failure diagnostics now identify the request phase, manager and
