@@ -124,10 +124,15 @@ package body Spawn.Pool.Tests is
       end Done;
    end Executor;
 
-   Test_Buffer : Ada.Strings.Unbounded.Unbounded_String;
+   Test_Buffer   : Ada.Strings.Unbounded.Unbounded_String;
+   Slow_Reap_Ack : Unbounded_String;
+   --  Path owned by the single live-diagnostic test while its pool is open.
 
    procedure Test_Log (Msg : String);
    --  Append message to test buffer.
+
+   procedure Slow_Reap_Log (Msg : String);
+   --  Let the fixture reply only after its complete diagnostic was logged.
 
    Test_Log_Exception : exception;
 
@@ -588,7 +593,9 @@ package body Spawn.Pool.Tests is
       Marker    : constant String := Directory & "/marker";
       Script    : constant String :=
         "trap ""/bin/sleep 0.03; /bin/rm marker; exit 0"" TERM; "
-        & ": > marker; /bin/sleep 30";
+        & ": > marker; /bin/sleep 30 & wait";
+      --  A signal between fork and exec does not stop a foreground sleep.
+      --  Waiting for a background one lets bash run the trap at once.
       Created   : Boolean := False;
 
       procedure Check_Cancellation (Structured : Boolean);
@@ -2297,6 +2304,15 @@ package body Spawn.Pool.Tests is
    procedure Protocol_Failure_Poisons_Pool
    is
       Variable_Name : constant String := "SPAWN_TEST_SUPERVISION_STAGE";
+      Ack_Variable  : constant String := "SPAWN_TEST_LOG_ACK";
+      Ack_Was_Set   : constant Boolean :=
+        Ada.Environment_Variables.Exists (Name => Ack_Variable);
+      Original_Ack  : constant String :=
+        (if Ack_Was_Set
+         then Ada.Environment_Variables.Value (Name => Ack_Variable)
+         else "");
+      Ack_Path      : constant String := Ada.Directories.Full_Name
+        ("obj/reap-ack-" & Anet.Util.Random_String (Len => 12));
       Was_Set       : constant Boolean :=
         Ada.Environment_Variables.Exists (Name => Variable_Name);
       Original      : constant Unbounded_String :=
@@ -2310,6 +2326,18 @@ package body Spawn.Pool.Tests is
       procedure Restore_Environment;
       --  Restore the external fixture selector after manager startup.
 
+      procedure Remove_Ack;
+      --  Release the live-diagnostic fixture path after closing the pool.
+
+      procedure Remove_Ack
+      is
+      begin
+         Slow_Reap_Ack := Null_Unbounded_String;
+         if Ada.Directories.Exists (Name => Ack_Path) then
+            Ada.Directories.Delete_File (Name => Ack_Path);
+         end if;
+      end Remove_Ack;
+
       procedure Restore_Environment
       is
       begin
@@ -2319,6 +2347,12 @@ package body Spawn.Pool.Tests is
                Value => To_String (Original));
          else
             Ada.Environment_Variables.Clear (Name => Variable_Name);
+         end if;
+         if Ack_Was_Set then
+            Ada.Environment_Variables.Set
+              (Name => Ack_Variable, Value => Original_Ack);
+         else
+            Ada.Environment_Variables.Clear (Name => Ack_Variable);
          end if;
       end Restore_Environment;
    begin
@@ -2348,6 +2382,67 @@ package body Spawn.Pool.Tests is
       Spawn.Pool.Cleanup;
       Initialized := False;
 
+      --  The fixture starts a frame, logs, then closes the incomplete frame.
+      --  The failure path must drain the pipe before returning to this caller.
+      Test_Buffer := Null_Unbounded_String;
+      Ada.Environment_Variables.Set (Name  => Variable_Name,
+                                     Value => "fail-stop");
+      Spawn.Pool.Init (Manager_Path => Protocol_Failure_Manager_Path,
+                       Log          => Test_Log'Access);
+      Initialized := True;
+      Restore_Environment;
+      Result := Spawn.Pool.Execute (Request => Request);
+      Assert (Condition => Result.Kind = Protocol.Protocol_Failed,
+              Message   => "fail-stopped manager completed its reply");
+      Assert
+        (Condition => Ada.Strings.Fixed.Index
+           (To_String (Test_Buffer), "point=reap_group errno=") > 0,
+         Message   => "manager C diagnostic missing before pool cleanup: "
+           & To_String (Test_Buffer));
+      Spawn.Pool.Cleanup;
+      Initialized := False;
+      Assert
+        (Condition => Ada.Strings.Fixed.Index
+           (To_String (Test_Buffer), "wait_status=125" & ASCII.LF) > 0,
+         Message   => "manager status was lost: " & To_String (Test_Buffer));
+      Test_Buffer := Null_Unbounded_String;
+
+      Ada.Environment_Variables.Set (Name  => Variable_Name,
+                                     Value => "slow-reap");
+      Ada.Environment_Variables.Set (Name => Ack_Variable, Value => Ack_Path);
+      Slow_Reap_Ack := To_Unbounded_String (Ack_Path);
+      Spawn.Pool.Init (Manager_Path => Protocol_Failure_Manager_Path,
+                       Log          => Slow_Reap_Log'Access);
+      Initialized := True;
+      Restore_Environment;
+      --  The fixture replies after six seconds plus the live-log handshake.
+      --  A finite request therefore needs the additional reap allowance.
+      Request.Timeout := 50;
+      Result := Spawn.Pool.Execute (Request => Request);
+      Assert (Condition => Result.Kind = Protocol.Exited
+                and then Result.Exit_Status = 0,
+              Message   => "slow reap lost the successful result");
+      Assert
+        (Condition => Ada.Strings.Fixed.Index
+           (To_String (Test_Buffer), "reap_group waiting elapsed_ms=1000") > 0
+           and then Ada.Strings.Fixed.Index
+             (To_String (Test_Buffer),
+              "reap_group complete elapsed_ms=6000") > 0,
+         Message   => "slow reap diagnostics missing before pool cleanup");
+      for Number in 1 .. 24 loop
+         Assert
+           (Condition => Ada.Strings.Fixed.Index
+              (To_String (Test_Buffer),
+               " output: reap detail " & Ada.Strings.Fixed.Trim
+                 (Number'Image, Ada.Strings.Both)
+               & " more diagnostic output" & ASCII.LF) > 0,
+            Message   => "missing complete diagnostic line" & Number'Image);
+      end loop;
+      Spawn.Pool.Cleanup;
+      Initialized := False;
+      Remove_Ack;
+      Test_Buffer := Null_Unbounded_String;
+
       Spawn.Pool.Init (Manager_Path => Manager_Path);
       Initialized := True;
       Spawn.Pool.Execute (Command => "/bin/true");
@@ -2360,6 +2455,7 @@ package body Spawn.Pool.Tests is
          if Initialized then
             Spawn.Pool.Cleanup;
          end if;
+         Remove_Ack;
          raise;
    end Protocol_Failure_Poisons_Pool;
 
@@ -2594,6 +2690,23 @@ package body Spawn.Pool.Tests is
          end if;
          raise;
    end Relative_Socket_Transport;
+
+   -------------------------------------------------------------------------
+
+   procedure Slow_Reap_Log (Msg : String)
+   is
+      Ack : Ada.Text_IO.File_Type;
+   begin
+      Test_Log (Msg => Msg);
+      if Ada.Strings.Fixed.Index (Msg, " output: reap fixture ready") > 0
+        and then Length (Slow_Reap_Ack) > 0
+      then
+         Ada.Text_IO.Create (File => Ack,
+                             Name => To_String (Slow_Reap_Ack),
+                             Form => "shared=no");
+         Ada.Text_IO.Close (File => Ack);
+      end if;
+   end Slow_Reap_Log;
 
    -------------------------------------------------------------------------
 

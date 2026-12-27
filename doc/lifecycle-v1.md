@@ -51,9 +51,30 @@ without ownership. A descendant-reap failure after retirement also fail-stops,
 but does not signal the now reusable numeric identity again. The pool observes
 the lost connection as a protocol failure and poisons every manager.
 
-Leader and descendant reaping after termination have fixed grace-period
-deadlines. An uninterruptible child therefore fail-stops its manager instead
-of blocking pool cancellation indefinitely.
+Before an internal fail-stop, the C executor attempts a bounded stderr
+record with the failing operation, `errno` and exit code. The pool drains
+manager output and reports the status from GNAT when it closes the process
+descriptor. This status is a numeric exit code or signal number as returned
+by GNAT.
+
+After sending SIGKILL to the group, the manager also sends it to the
+leader by PID, unless cancellation has already collected the leader
+during the grace period. It collects the leader, retires the group
+identity and collects the remaining children in that group. The result
+is returned after these waits finish. This applies to normal completion
+and to request timeouts.
+
+After one second the manager reports an outstanding reap and attempts to
+name up to eight processes with their PID, parent PID, name and state.
+A slow completion records its measured duration, including after a
+scheduling delay that prevented the first warning. The pool forwards
+diagnostics while it waits for the reply.
+
+The leader and remaining children share a ten-minute reap deadline. On
+expiry the manager makes a final nonblocking check and reports processes
+still pending before it fail-stops. Finite requests include the reap
+budget in the pool's first-result deadline. Cancellation has its own
+one-second deadline measured from the cancellation request.
 
 This lifecycle contract has no independent cancellation of a single request.
 `Spawn.Pool.Cleanup` stops new leases, interrupts all managers, waits for active

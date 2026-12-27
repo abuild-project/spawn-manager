@@ -217,6 +217,100 @@ package body Spawn.Transport.Tests is
 
    -------------------------------------------------------------------------
 
+   procedure Diagnostic_Deadline
+   is
+      procedure Check_Deadline (Close_Output : Boolean);
+      --  Send the reply between the original and a wrongly renewed deadline.
+
+      procedure Check_Deadline (Close_Output : Boolean)
+      is
+         Sockets     : Descriptor_Array := (others => -1);
+         Diagnostics : Descriptor_Array := (others => -1);
+         Reported    : Boolean := False;
+         Timed_Out   : Boolean := False;
+         Closed      : Boolean := False;
+
+         procedure Report (Output : String);
+         --  Record receipt of the diagnostic before the socket deadline.
+
+         procedure Report (Output : String)
+         is
+         begin
+            Assert (Condition => Output = "q",
+                    Message   => "unexpected diagnostic bytes");
+            Reported := True;
+         end Report;
+
+         task Writer is
+            entry Start;
+            entry Join;
+         end Writer;
+
+         task body Writer
+         is
+         begin
+            accept Start;
+            delay 0.300;
+            Raw_Send (Descriptor => Diagnostics (0), Data => (1 => 16#71#));
+            if Close_Output then
+               Closed := C_Close (Descriptor => Diagnostics (0)) = 0;
+            end if;
+            delay 0.250;
+            Raw_Send (Descriptor => Sockets (0), Data => Test_Frame);
+            accept Join;
+         end Writer;
+      begin
+         Open_Pair (Descriptors => Sockets);
+         Open_Pair (Descriptors => Diagnostics);
+         Writer.Start;
+         begin
+            declare
+               Frame : constant Ada.Streams.Stream_Element_Array :=
+                 Receive_Frame
+                   (Descriptor            => Sockets (1),
+                    Active_Bound          => Protocol.Maximum_Frame_Size,
+                    First_Byte_Timeout_MS => 400,
+                    Diagnostic_FD         => Diagnostics (1),
+                    Report                => Report'Access);
+               pragma Unreferenced (Frame);
+            begin
+               null;
+            end;
+         exception
+            when Transport_Timeout =>
+               Timed_Out := True;
+         end;
+         Writer.Join;
+         if Closed then
+            Diagnostics (0) := -1;
+         end if;
+         Assert (Condition => Reported,
+                 Message   => "diagnostic was not delivered before timeout");
+         Assert (Condition => not Close_Output or else Closed,
+                 Message   => "diagnostic fixture did not close its output");
+         Assert (Condition => Timed_Out,
+                 Message   => "diagnostics extended the first-byte deadline");
+         Close_Pair (Descriptors => Sockets);
+         Close_Pair (Descriptors => Diagnostics);
+      exception
+         when others =>
+            if not Writer'Terminated then
+               abort Writer;
+            end if;
+            if Closed then
+               Diagnostics (0) := -1;
+            end if;
+            Close_Pair (Descriptors => Sockets);
+            Close_Pair (Descriptors => Diagnostics);
+            raise;
+      end Check_Deadline;
+   begin
+      Check_Deadline (Close_Output => True);
+      Check_Deadline (Close_Output => False);
+   end Diagnostic_Deadline;
+
+   -------------------------------------------------------------------------
+
    procedure Extra_Data_Is_Rejected
    is
       Descriptors : Descriptor_Array;
@@ -350,6 +444,9 @@ package body Spawn.Transport.Tests is
       T.Add_Test_Routine
         (Routine => First_Byte_Timeout'Access,
          Name    => "Bound first frame byte");
+      T.Add_Test_Routine
+        (Routine => Diagnostic_Deadline'Access,
+         Name    => "Keep first-byte deadline during diagnostic output");
       T.Add_Test_Routine
         (Routine => Completion_Timeout'Access,
          Name    => "Bound incomplete frame");

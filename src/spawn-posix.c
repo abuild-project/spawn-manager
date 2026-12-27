@@ -27,12 +27,15 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -48,6 +51,9 @@
 #define DESCRIPTOR_CEILING_UNINITIALIZED -2
 #define POLL_SLICE_MS 10
 #define TERMINATION_GRACE_MS 100
+#define REAP_WARNING_MS 1000
+#define REAP_LIMIT_MS 600000
+#define REAP_LOG_PROCESSES 8
 #define SHUTDOWN_REAP_WAIT_MS 1000
 /* Linux pidfd_send_signal group selector, available since Linux 6.9. */
 #define PIDFD_PROCESS_GROUP_FLAG (1U << 2)
@@ -69,6 +75,8 @@ extern char **environ;
  * instead of spinning while the request executor completes a transition.
  */
 static pthread_mutex_t group_state_lock = PTHREAD_MUTEX_INITIALIZER;
+/* Serialize temporary stderr flag changes between manager threads. */
+static pthread_mutex_t diagnostic_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t active_group;
 static int shutdown_requested;
 /*
@@ -113,20 +121,82 @@ struct child_error {
 	int error_number;
 };
 
+/* Use the manager thread's signal mask and report failures through errno. */
+static int set_manager_signal_mask(
+	int how,
+	const sigset_t *mask,
+	sigset_t *old_mask);
+
+/* Write one bounded diagnostic without blocking on the manager stderr pipe. */
+static void write_diagnostic(const char *message, size_t length)
+{
+	sigset_t blocked;
+	sigset_t original;
+	sigset_t pending;
+	int saved_errno = errno;
+	int flags;
+
+	if (pthread_mutex_trylock(&diagnostic_lock) != 0)
+		return;
+
+	/* A closed pipe must not terminate a manager that can still recover. */
+	if (sigemptyset(&blocked) == 0 && sigaddset(&blocked, SIGPIPE) == 0
+	    && set_manager_signal_mask(SIG_BLOCK, &blocked, &original) == 0) {
+		flags = fcntl(STDERR_FILENO, F_GETFL);
+		if (flags >= 0 && sigpending(&pending) == 0
+		    && ((flags & O_NONBLOCK) || fcntl(STDERR_FILENO, F_SETFL,
+			flags | O_NONBLOCK) == 0)) {
+			if (write(STDERR_FILENO, message, length) < 0
+			    && errno == EPIPE
+			    && sigismember(&pending, SIGPIPE) == 0) {
+				struct timespec immediate = { 0, 0 };
+
+				(void)sigtimedwait(&blocked, NULL, &immediate);
+			}
+			if (!(flags & O_NONBLOCK))
+				(void)fcntl(STDERR_FILENO, F_SETFL, flags);
+		}
+		(void)set_manager_signal_mask(SIG_SETMASK, &original, NULL);
+	}
+	(void)pthread_mutex_unlock(&diagnostic_lock);
+	errno = saved_errno;
+}
+
+/* Preserve the failing operation and errno before terminating the manager. */
+static void log_fail_stop(const char *point, int error_number)
+{
+	char message[192];
+	int length = snprintf(message, sizeof(message),
+		"Spawn Manager fail-stop point=%s errno=%d exit_status=%d\n",
+		point, error_number, CONTAINMENT_FAILURE_EXIT);
+
+	if (length > 0 && (size_t)length < sizeof(message))
+		write_diagnostic(message, (size_t)length);
+}
+
+/* Report the original error without making cleanup depend on log delivery. */
+static _Noreturn void fail_stop(const char *point, int error_number)
+{
+	log_fail_stop(point, error_number);
+	_exit(CONTAINMENT_FAILURE_EXIT);
+}
+
 /* Acquire the small cross-task process-group ownership lock. */
 static void lock_group_state(void)
 {
 	int error = pthread_mutex_lock(&group_state_lock);
 
 	if (error != 0)
-		_exit(CONTAINMENT_FAILURE_EXIT);
+		fail_stop("lock_group_state", error);
 }
 
 /* Release the process-group ownership lock after publishing a full state. */
 static void unlock_group_state(void)
 {
-	if (pthread_mutex_unlock(&group_state_lock) != 0)
-		_exit(CONTAINMENT_FAILURE_EXIT);
+	int error = pthread_mutex_unlock(&group_state_lock);
+
+	if (error != 0)
+		fail_stop("unlock_group_state", error);
 }
 
 /* Initialize the complete result record for one terminal outcome. */
@@ -614,51 +684,6 @@ static int reap_observed_leader(pid_t pid)
 	return 0;
 }
 
-/*
- * Reap a killed leader within one grace period and retire its group identity.
- */
-static int reap_terminated_leader(
-	pid_t pid,
-	int *leader_reaped)
-{
-	int ignored_status;
-	int64_t deadline = monotonic_milliseconds() + TERMINATION_GRACE_MS;
-
-	for (;;) {
-		pid_t waited;
-		int wait_error;
-
-		/*
-		 * Retire the numeric identity atomically with waitpid so the shutdown
-		 * task can never signal a recycled number.
-		 */
-		lock_group_state();
-		waited = waitpid(pid, &ignored_status, WNOHANG);
-		wait_error = waited < 0 ? errno : ECHILD;
-		if (waited == pid || (waited < 0 && wait_error == ECHILD)) {
-			active_group = 0;
-			*leader_reaped = 1;
-		}
-		unlock_group_state();
-		if (waited == pid || (waited < 0 && wait_error == ECHILD))
-			return 0;
-		if (waited < 0 && wait_error != EINTR) {
-			errno = wait_error;
-			return -1;
-		}
-		if (remaining_milliseconds(deadline) == 0) {
-			errno = ETIMEDOUT;
-			return -1;
-		}
-		{
-			struct timespec pause = {
-				0, POLL_SLICE_MS * 1000 * 1000
-			};
-			(void)nanosleep(&pause, NULL);
-		}
-	}
-}
-
 /* Reap adopted group members until none remain or the deadline fails. */
 static int reap_group(pid_t group, int64_t deadline)
 {
@@ -678,6 +703,177 @@ static int reap_group(pid_t group, int64_t deadline)
 			return -1;
 		}
 		(void)nanosleep(&pause, NULL);
+	}
+}
+
+/* Return elapsed monotonic time, or -1 with errno from the failed clock. */
+static int64_t reap_elapsed_ms(int64_t started)
+{
+	int64_t now = monotonic_milliseconds();
+
+	return now < 0 ? -1 : now - started;
+}
+
+/* Report time spent in a slow reap without changing the request result. */
+static void log_reap_duration(const char *outcome, int64_t elapsed)
+{
+	char message[192];
+	int length = snprintf(message, sizeof(message),
+		"Spawn Manager reap_group %s elapsed_ms=%" PRId64 "\n",
+		outcome, elapsed);
+
+	if (length > 0 && (size_t)length < sizeof(message))
+		write_diagnostic(message, (size_t)length);
+}
+
+/* Name the processes that still hold up the reap, one record each. */
+static void log_unreaped(pid_t group)
+{
+	DIR *proc = opendir("/proc");
+	struct dirent *item;
+	int count = 0;
+
+	if (proc == NULL)
+		return;
+	while (count < REAP_LOG_PROCESSES && (item = readdir(proc)) != NULL) {
+		char path[64], text[512], message[256];
+		char *name, *end;
+		char state;
+		int fd, parent, member, length;
+		ssize_t size;
+
+		if (item->d_name[0] < '0' || item->d_name[0] > '9')
+			continue;
+		(void)snprintf(path, sizeof(path), "/proc/%.16s/stat",
+			item->d_name);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		size = read(fd, text, sizeof(text) - 1);
+		(void)close(fd);
+		if (size <= 0)
+			continue;
+		text[size] = '\0';
+		name = strchr(text, '(');
+		end = strrchr(text, ')');
+		if (name == NULL || end == NULL
+		    || sscanf(end + 1, " %c %d %d",
+			&state, &parent, &member) != 3
+		    || (member != group
+			&& strtol(item->d_name, NULL, 10) != group))
+			continue;
+		*end = '\0';
+		/* Process names must fit on a single diagnostic line. */
+		for (char *next = name + 1; next < end; ++next)
+			if ((unsigned char)*next < ' ' || *next == 0x7f)
+				*next = '?';
+		length = snprintf(message, sizeof(message),
+			"Spawn Manager reap_group pid=%.16s ppid=%d"
+			" name=%.32s state=%c\n",
+			item->d_name, parent, name + 1, state);
+		if (length > 0 && (size_t)length < sizeof(message))
+			write_diagnostic(message, (size_t)length);
+		++count;
+	}
+	(void)closedir(proc);
+}
+
+/*
+ * Collect what has exited: first the leader by PID, which can have left its
+ * group, then the group. Return 1 once nothing is left, or 0 to try again.
+ * Return -1 on a wait error, retaining errno and the failed wait point.
+ */
+static int reap_exited(
+	pid_t pid,
+	int *leader_reaped,
+	const char **failure_point)
+{
+	int status;
+	int wait_error;
+	pid_t waited;
+
+	if (!*leader_reaped) {
+		*failure_point = "reap_terminated_leader";
+		/*
+		 * Retire the numeric identity atomically with waitpid so the shutdown
+		 * task can never signal a recycled number.
+		 */
+		lock_group_state();
+		waited = waitpid(pid, &status, WNOHANG);
+		wait_error = errno;
+		if (waited == pid || (waited < 0 && wait_error == ECHILD)) {
+			active_group = 0;
+			*leader_reaped = 1;
+		}
+		unlock_group_state();
+		if (!*leader_reaped) {
+			errno = wait_error;
+			return waited < 0 && wait_error != EINTR ? -1 : 0;
+		}
+	}
+	*failure_point = "reap_group";
+	do {
+		waited = waitpid(-pid, &status, WNOHANG);
+	} while (waited > 0);
+	if (waited < 0 && errno == ECHILD)
+		return 1;
+	return waited < 0 && errno != EINTR ? -1 : 0;
+}
+
+/*
+ * Wait until the killed leader and its group have exited. The limit is far
+ * above any observed exit and only keeps a request from waiting forever.
+ * Cancellation has its own bound in wait_for_request_reaping.
+ */
+static int reap_request(
+	pid_t pid,
+	int *leader_reaped,
+	const char **failure_point)
+{
+	struct timespec pause = { 0, POLL_SLICE_MS * 1000 * 1000 };
+	int64_t started = monotonic_milliseconds();
+	int expired = 0;
+	int warned = 0;
+
+	if (started < 0) {
+		*failure_point = "reap_clock";
+		return -1;
+	}
+	for (;;) {
+		int finished = reap_exited(pid, leader_reaped, failure_point);
+		int64_t elapsed;
+
+		if (finished < 0)
+			return -1;
+		elapsed = reap_elapsed_ms(started);
+		if (finished) {
+			if (warned || elapsed >= REAP_WARNING_MS)
+				log_reap_duration("complete", elapsed);
+			return 0;
+		}
+		/* A failed clock is not an expired limit; keep its errno. */
+		if (elapsed < 0) {
+			*failure_point = "reap_clock";
+			return -1;
+		}
+		if (expired) {
+			log_reap_duration("timeout", elapsed);
+			log_unreaped(pid);
+			errno = ETIMEDOUT;
+			return -1;
+		}
+		if (!warned && elapsed >= REAP_WARNING_MS) {
+			log_reap_duration("waiting", elapsed);
+			log_unreaped(pid);
+			warned = 1;
+		}
+		/*
+		 * The last wait result may be stale when the limit is checked.
+		 * Drain again without a pause before giving up.
+		 */
+		expired = elapsed >= REAP_LIMIT_MS;
+		if (!expired)
+			(void)nanosleep(&pause, NULL);
 	}
 }
 
@@ -716,22 +912,28 @@ static int kill_active_group(void)
 	return 0;
 }
 
-/* Start termination under the lock without shortening an existing grace. */
-static int start_group_termination(int allow_grace)
+/*
+ * Start termination under the lock without shortening an existing grace.
+ * Without a grace this sends both signals; name the one that failed.
+ */
+static int start_group_termination(int allow_grace, const char **failure_point)
 {
 	int64_t started;
 
 	if (group_kill_deadline != 0)
 		return 0;
 	started = allow_grace ? monotonic_milliseconds() : -1;
+	*failure_point = "signal_group_sigterm";
 	if (signal_active_group(SIGTERM) < 0) {
 		if (errno != ESRCH)
 			return -1;
 		group_kill_deadline = -1;
 		return 0;
 	}
-	if (started < 0)
+	if (started < 0) {
+		*failure_point = "signal_group_sigkill";
 		return kill_active_group();
+	}
 	group_kill_deadline = started + TERMINATION_GRACE_MS;
 	return 0;
 }
@@ -740,8 +942,13 @@ static int start_group_termination(int allow_grace)
  * Finish group cleanup as the sole reaper. The cancellation pidfd allows the
  * whole group to be collected early even if its shell leader exits first.
  * With numeric signaling, keep the leader pinned until the final signal.
+ * On failure, identify the operation that produced errno for the executor.
  */
-static int terminate_group(pid_t pid, int allow_grace, int *leader_reaped)
+static int terminate_group(
+	pid_t pid,
+	int allow_grace,
+	int *leader_reaped,
+	const char **failure_point)
 {
 	int fd;
 	int killed;
@@ -751,10 +958,11 @@ static int terminate_group(pid_t pid, int allow_grace, int *leader_reaped)
 	lock_group_state();
 	if (active_group != pid) {
 		unlock_group_state();
+		*failure_point = "check_group_identity";
 		errno = ECHILD;
 		return -1;
 	}
-	if (start_group_termination(allow_grace) < 0) {
+	if (start_group_termination(allow_grace, failure_point) < 0) {
 		unlock_group_state();
 		return -1;
 	}
@@ -766,17 +974,22 @@ static int terminate_group(pid_t pid, int allow_grace, int *leader_reaped)
 		siginfo_t ignored;
 		int observed = observe_leader(pid, fd, deadline, &ignored);
 
-		if (observed < 0)
+		if (observed < 0) {
+			*failure_point = "observe_leader";
 			return -1;
+		}
 		if (observed > 0) {
-			if (reap_observed_leader(pid) < 0)
+			if (reap_observed_leader(pid) < 0) {
+				*failure_point = "reap_observed_leader";
 				return -1;
+			}
 			*leader_reaped = 1;
 			if (reap_group(pid, deadline) == 0) {
 				/* A member's parent may have left the group. */
 				if (signal_pidfd_group(fd, 0) < 0 && errno == ESRCH)
 					return 0;
 			} else if (errno != ETIMEDOUT) {
+				*failure_point = "reap_group";
 				return -1;
 			}
 		}
@@ -787,23 +1000,27 @@ static int terminate_group(pid_t pid, int allow_grace, int *leader_reaped)
 	lock_group_state();
 	killed = kill_active_group();
 	unlock_group_state();
-	if (killed < 0)
+	if (killed < 0) {
+		*failure_point = "signal_group_sigkill";
 		return -1;
-	if (!*leader_reaped && reap_terminated_leader(pid, leader_reaped) < 0)
+	}
+	/* The unreaped leader pins its PID, even if it has left the group. */
+	if (!*leader_reaped && kill(pid, SIGKILL) < 0 && errno != ESRCH) {
+		*failure_point = "signal_leader_sigkill";
 		return -1;
-	return reap_group(
-		pid, monotonic_milliseconds() + TERMINATION_GRACE_MS);
+	}
+	return reap_request(pid, leader_reaped, failure_point);
 }
 
 /* Fail closed immediately when containment or the reap bound is lost. */
-static _Noreturn void fail_stop(void)
+static _Noreturn void fail_stop_request(const char *point, int error_number)
 {
 	lock_group_state();
 	shutdown_requested = 1;
 	if (active_group > 0 || group_pidfd >= 0)
 		(void)signal_active_group(SIGKILL);
 	unlock_group_state();
-	_exit(CONTAINMENT_FAILURE_EXIT);
+	fail_stop(point, error_number);
 }
 
 /*
@@ -811,16 +1028,13 @@ static _Noreturn void fail_stop(void)
  * A fixed one-second deadline stays below the pool's three-second wait; a
  * stalled executor fail-stops rather than deadlocking an interrupt-server task.
  */
-static void wait_for_request_reaping(void)
+static void wait_for_request_reaping(int64_t started)
 {
-	int64_t started = monotonic_milliseconds();
-	int64_t deadline;
-
-	if (started < 0)
-		fail_stop();
-	deadline = started > INT64_MAX - SHUTDOWN_REAP_WAIT_MS
+	int64_t deadline = started > INT64_MAX - SHUTDOWN_REAP_WAIT_MS
 		? INT64_MAX : started + SHUTDOWN_REAP_WAIT_MS;
+
 	for (;;) {
+		int64_t now;
 		int pending;
 		int pause = POLL_SLICE_MS;
 		int escalated = 0;
@@ -839,11 +1053,14 @@ static void wait_for_request_reaping(void)
 		}
 		unlock_group_state();
 		if (escalated < 0)
-			fail_stop();
+			fail_stop_request("signal_group_sigkill", errno);
 		if (!pending)
 			return;
-		if (remaining_milliseconds(deadline) == 0)
-			fail_stop();
+		now = monotonic_milliseconds();
+		if (now < 0)
+			fail_stop_request("shutdown_reap_clock", errno);
+		if (now >= deadline)
+			fail_stop_request("wait_for_request_reaping", ETIMEDOUT);
 		(void)poll(NULL, 0, pause);
 	}
 }
@@ -856,8 +1073,13 @@ static void wait_for_request_reaping(void)
 void spawn_posix_terminate_current(void)
 {
 	int saved_errno = errno;
-	int started = 0;
+	int64_t started = monotonic_milliseconds();
+	int signaled = 0;
+	const char *failure_point = "signal_group_sigterm";
 
+	/* Report a failed clock before a cleanup call can replace errno. */
+	if (started < 0)
+		fail_stop_request("shutdown_reap_clock", errno);
 	lock_group_state();
 	shutdown_requested = 1;
 	if (active_group > 0 && group_kill_deadline >= 0) {
@@ -865,12 +1087,12 @@ void spawn_posix_terminate_current(void)
 			request_cancelled = 1;
 		if (group_pidfd < 0)
 			group_pidfd = open_group_pidfd(active_group);
-		started = start_group_termination(1);
+		signaled = start_group_termination(1, &failure_point);
 	}
 	unlock_group_state();
-	if (started < 0)
-		fail_stop();
-	wait_for_request_reaping();
+	if (signaled < 0)
+		fail_stop_request(failure_point, errno);
+	wait_for_request_reaping(started);
 	errno = saved_errno;
 }
 
@@ -902,6 +1124,7 @@ int spawn_posix_execute(
 	int pidfd = -1;
 	int leader_reaped = 0;
 	int containment_failed = 0;
+	const char *failure_point = "reap_observed_leader";
 	int manager_signals_blocked = 0;
 	int group_setup_error = 0;
 	int64_t started;
@@ -1056,11 +1279,11 @@ int spawn_posix_execute(
 	case 1:
 		break;
 	case 0:
-		if (terminate_group(pid, 1, &leader_reaped) < 0) {
+		if (terminate_group(pid, 1, &leader_reaped, &failure_point) < 0) {
 			set_result(result, SPAWN_POSIX_INTERNAL_ERROR, -1, 0,
 				SPAWN_POSIX_TERMINATE_GROUP, errno);
-			if (leader_reaped)
-				containment_failed = 1;
+			/* The termination path already owns this failure. */
+			containment_failed = 1;
 			goto cleanup;
 		}
 		set_result(result, SPAWN_POSIX_TIMED_OUT, -1, 0,
@@ -1077,11 +1300,11 @@ int spawn_posix_execute(
 		int waited = observe_leader(
 			pid, pidfd, deadline, &leader_information);
 		if (waited == 0) {
-			if (terminate_group(pid, 1, &leader_reaped) < 0) {
+			if (terminate_group(
+					pid, 1, &leader_reaped, &failure_point) < 0) {
 				set_result(result, SPAWN_POSIX_INTERNAL_ERROR, -1, 0,
 					SPAWN_POSIX_TERMINATE_GROUP, errno);
-				if (leader_reaped)
-					containment_failed = 1;
+				containment_failed = 1;
 				goto cleanup;
 			}
 			set_result(result, SPAWN_POSIX_TIMED_OUT, -1, 0,
@@ -1138,7 +1361,7 @@ int spawn_posix_execute(
 	 * Phase 6: a terminal leader may leave descendants in its group. Terminate
 	 * and reap them before allowing that leader result to cross the boundary.
 	 */
-	if (terminate_group(pid, 0, &leader_reaped) < 0) {
+	if (terminate_group(pid, 0, &leader_reaped, &failure_point) < 0) {
 		set_result(result, SPAWN_POSIX_INTERNAL_ERROR, -1, 0,
 			SPAWN_POSIX_TERMINATE_GROUP, errno);
 		containment_failed = 1;
@@ -1148,23 +1371,23 @@ cleanup:
 	/* Close parent descriptors and contain failures through one ownership exit. */
 	if (result->kind == SPAWN_POSIX_INTERNAL_ERROR && !containment_failed
 	    && !leader_reaped
-	    && terminate_group(pid, 1, &leader_reaped) < 0) {
+	    && terminate_group(pid, 1, &leader_reaped, &failure_point) < 0) {
 		set_result(result, SPAWN_POSIX_INTERNAL_ERROR, -1, 0,
 			SPAWN_POSIX_TERMINATE_GROUP, errno);
 		containment_failed = 1;
 	}
 	if (containment_failed) {
 		/* Never resume the manager after losing request-group ownership. */
-		fail_stop();
+		fail_stop_request(failure_point, result->error_number);
 	}
 	if (manager_signals_blocked
 	    && set_manager_signal_mask(
 		SIG_SETMASK, &original_signal_mask, NULL) < 0)
-		_exit(CONTAINMENT_FAILURE_EXIT);
+		fail_stop("restore_signal_mask", errno);
 	lock_group_state();
 	if (active_group != 0) {
 		unlock_group_state();
-		_exit(CONTAINMENT_FAILURE_EXIT);
+		fail_stop("retire_group_identity", 0);
 	}
 	/* Report cancellation when a TERM handler exits with its own status. */
 	if (request_cancelled && result->kind == SPAWN_POSIX_EXITED)

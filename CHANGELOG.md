@@ -20,6 +20,12 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 - Transport failure diagnostics now identify the request phase, manager and
   original socket or protocol exception.
+- Manager cleanup logs the process status and captures the C fail-stop
+  diagnostic with the failing operation and `errno`.
+- Use a shared ten-minute reap deadline for the leader and its group after
+  completion or request timeout. Confirm expiry with a final nonblocking
+  check. Report slow reaps after one second while the pool waits and record
+  their actual duration. Cancellation keeps a separate one-second deadline.
 
 ## [0.3.2] - 2026-12-24
 

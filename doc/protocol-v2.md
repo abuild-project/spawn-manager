@@ -165,8 +165,10 @@ discarded to make it fit.
 Frames use a nonblocking stream socket. Sending a frame and completing a frame
 after its first received byte each have a fixed five-second monotonic deadline.
 For a finite child timeout, the first result byte is bounded by that timeout
-plus the transport allowance. An unlimited child also has an unlimited
-first-result-byte wait because version 2 has no heartbeat protocol.
+plus the ten-minute reap allowance and the transport allowance. An
+unlimited child has an unlimited first-result-byte wait because version 2
+has no heartbeat protocol. The first-result deadline stays fixed across
+diagnostic output and closure of the diagnostic pipe.
 
 Anet owns creation, connection and lifetime of the Unix stream socket. Exact
 frame transfer is implemented by `Spawn.Transport` on its raw descriptor,

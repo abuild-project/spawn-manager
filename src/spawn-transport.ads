@@ -28,16 +28,25 @@ package Spawn.Transport is
 
    Frame_Completion_Timeout_MS : constant Positive := 5_000;
 
+   procedure Drain_Diagnostics
+     (Descriptor : Interfaces.C.int;
+      Report     : not null access procedure (Output : String));
+   --  Forward a bounded amount of queued diagnostic output without waiting.
+
    function Receive_Frame
      (Descriptor            : Interfaces.C.int;
       Active_Bound          : Positive;
       First_Byte_Timeout_MS : Interfaces.Integer_64
         := Interfaces.Integer_64 (-1);
-      Completion_Timeout_MS : Positive := Frame_Completion_Timeout_MS)
+      Completion_Timeout_MS : Positive := Frame_Completion_Timeout_MS;
+      Diagnostic_FD         : Interfaces.C.int := Interfaces.C.int (-1);
+      Report                : access procedure (Output : String) := null)
       return Ada.Streams.Stream_Element_Array;
    --  Receive exactly one bounded frame from a nonblocking stream socket.
    --  The first timeout may be indefinite. Once any byte arrives, the
    --  independent completion timeout covers the rest of the frame.
+   --  Forward output from the optional, exclusively read descriptor while
+   --  waiting for the first byte. Reading it never extends the deadline.
 
    procedure Send_Frame
      (Descriptor : Interfaces.C.int;

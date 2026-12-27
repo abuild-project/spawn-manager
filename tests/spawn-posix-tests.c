@@ -41,10 +41,25 @@
 #define SPECIAL_ARGUMENT "space\tquote'\"\\glob*?[$(not-shell)]"
 #define CONTAINMENT_EXIT_STATUS 125
 
+enum group_reap_observation {
+	GROUP_REAP_REAL,
+	GROUP_REAP_SHORT,
+	GROUP_REAP_LATE_OBSERVATION,
+	GROUP_REAP_SLOW,
+	GROUP_REAP_STALE_ZERO,
+	GROUP_REAP_STILL_PENDING
+};
+
+enum group_pidfd_test {
+	GROUP_PIDFD_DISABLED,
+	GROUP_PIDFD_DELAY_REAP,
+	GROUP_PIDFD_ESCALATE
+};
+
 static unsigned int passed;
 /* Test-only linker wrappers inject one precise supervision failure each. */
 static pid_t wrapper_owner = -1;
-static int fail_group_termination_once;
+static int fail_group_signal_once;
 static int fail_parent_setpgid_once;
 static int fail_proc_scan_once;
 static int fail_proc_read_once;
@@ -52,13 +67,29 @@ static int fail_close_range_once;
 static int fail_pidfd_open_once;
 static int fail_waitpid_once;
 static int fail_group_reap_once;
-static int stall_leader_reap;
+/* Fail this monotonic clock read of the current thread, counted from one. */
+static _Thread_local int fail_clock_read;
+static enum group_reap_observation reap_observation;
+static int group_reap_elapsed_ms;
+static int group_reap_old_limit_checks;
+static struct timespec group_reap_clock_base;
+static int leader_reap_delay_ms;
+static int extra_group_zeros;
 static int group_signal_after_reap;
 static int interrupt_waitpid_once;
 static int track_group_lifetime;
 static const char *group_setup_wait_path;
 static pid_t tracked_group = -1;
 static int tracked_leader_reaped;
+/* Set before starting the executor; signal observations share its lock. */
+static enum group_pidfd_test group_pidfd_test;
+static int emulated_group_pidfd = -1;
+static struct timespec group_reap_release;
+static int pidfd_term_seen;
+static int pidfd_reap_delayed;
+static int pidfd_kill_after_reap;
+static int pidfd_child_killed;
+static int kill_at_reaped_leader;
 static int signal_marker_fd = -1;
 static int lifecycle_marker_fd = -1;
 static atomic_int pause_parent_after_fork;
@@ -79,10 +110,20 @@ int __real_kill(pid_t pid, int signal);
 int __real_setpgid(pid_t pid, pid_t group);
 long __real_syscall(long number, ...);
 pid_t __real_waitpid(pid_t pid, int *status, int options);
+int __real_clock_gettime(clockid_t clock, struct timespec *time);
 
-/* Fail the first parent-side SIGTERM sent to a request process group. */
+/* Fail the selected parent-side signal to a request process group once. */
 int __wrap_kill(pid_t pid, int signal)
 {
+	if (getpid() == wrapper_owner
+	    && group_pidfd_test != GROUP_PIDFD_DISABLED
+	    && pid == tracked_group && tracked_leader_reaped
+	    && signal == SIGKILL) {
+		/* Do not forward a signal to a potentially recycled PID. */
+		kill_at_reaped_leader = 1;
+		errno = ESRCH;
+		return -1;
+	}
 	if (getpid() == wrapper_owner && track_group_lifetime
 	    && pid == -tracked_group && tracked_leader_reaped) {
 		char marker = 'r';
@@ -91,9 +132,10 @@ int __wrap_kill(pid_t pid, int signal)
 		if (lifecycle_marker_fd >= 0)
 			(void)write(lifecycle_marker_fd, &marker, sizeof(marker));
 	}
-	if (getpid() == wrapper_owner && pid < 0 && signal == SIGTERM
-	    && fail_group_termination_once) {
-		fail_group_termination_once = 0;
+	if (getpid() == wrapper_owner && pid < 0
+	    && fail_group_signal_once != 0
+	    && signal == fail_group_signal_once) {
+		fail_group_signal_once = 0;
 		errno = EPERM;
 		return -1;
 	}
@@ -166,7 +208,28 @@ int __wrap_setpgid(pid_t pid, pid_t group)
 	return __real_setpgid(pid, group);
 }
 
-/* Inject close_range failure while forwarding every supported core syscall. */
+#ifdef SYS_pidfd_send_signal
+/* Use real signals for the controlled group, bypassing numeric-PID tracking. */
+static int signal_test_group(int signal)
+{
+	if (signal == SIGTERM) {
+		pidfd_term_seen = 1;
+		if (__real_clock_gettime(CLOCK_MONOTONIC,
+				&group_reap_release) < 0)
+			_exit(97);
+		group_reap_release.tv_nsec += 400 * 1000 * 1000L;
+		if (group_reap_release.tv_nsec >= 1000000000L) {
+			++group_reap_release.tv_sec;
+			group_reap_release.tv_nsec -= 1000000000L;
+		}
+	}
+	if (signal == SIGKILL && tracked_leader_reaped)
+		pidfd_kill_after_reap = 1;
+	return __real_kill(-tracked_group, signal);
+}
+#endif
+
+/* Emulate group signaling only for the two pidfd cancellation fixtures. */
 long __wrap_syscall(long number, ...)
 {
 	va_list arguments;
@@ -198,7 +261,36 @@ long __wrap_syscall(long number, ...)
 			errno = EPERM;
 			return -1;
 		}
+		if (getpid() == wrapper_owner
+		    && group_pidfd_test != GROUP_PIDFD_DISABLED
+		    && pid == tracked_group) {
+			/* The executor has already observed this leader's exit
+			 * when it uses the group handle. Only signaling is
+			 * emulated, so the handle need not be a kernel pidfd.
+			 */
+			emulated_group_pidfd = open("/dev/null",
+				O_RDONLY | O_CLOEXEC);
+			return emulated_group_pidfd;
+		}
 		return __real_syscall(number, pid, flags);
+	}
+#endif
+#ifdef SYS_pidfd_send_signal
+	if (number == SYS_pidfd_send_signal) {
+		int fd = va_arg(arguments, int);
+		int signal = va_arg(arguments, int);
+
+		(void)va_arg(arguments, siginfo_t *);
+		unsigned int flags = va_arg(arguments, unsigned int);
+
+		va_end(arguments);
+		if (getpid() == wrapper_owner
+		    && group_pidfd_test != GROUP_PIDFD_DISABLED
+		    && fd == emulated_group_pidfd && tracked_group > 0
+		    && flags == (1U << 2))
+			return signal_test_group(signal);
+		errno = ENOSYS;
+		return -1;
 	}
 #endif
 	va_end(arguments);
@@ -206,10 +298,101 @@ long __wrap_syscall(long number, ...)
 	return -1;
 }
 
-/* Interrupt the first blocking parent wait selected by one regression. */
+/* Fail one selected read or control the clock for group observations. */
+int __wrap_clock_gettime(clockid_t clock, struct timespec *time)
+{
+	int result;
+
+	if (clock == CLOCK_MONOTONIC && fail_clock_read > 0
+	    && --fail_clock_read == 0) {
+		errno = EIO;
+		return -1;
+	}
+	result = __real_clock_gettime(clock, time);
+	if (result == 0 && clock == CLOCK_MONOTONIC
+	    && getpid() == wrapper_owner) {
+		if (group_reap_elapsed_ms > 0) {
+			*time = group_reap_clock_base;
+			time->tv_sec += group_reap_elapsed_ms / 1000;
+			time->tv_nsec +=
+				(group_reap_elapsed_ms % 1000) * 1000000L;
+			if (time->tv_nsec >= 1000000000L) {
+				++time->tv_sec;
+				time->tv_nsec -= 1000000000L;
+			}
+		} else if (reap_observation != GROUP_REAP_REAL
+		    || leader_reap_delay_ms > 0) {
+			group_reap_clock_base = *time;
+		}
+	}
+	return result;
+}
+
+/* Inject the requested wait outcome only in the supervising test process. */
 pid_t __wrap_waitpid(pid_t pid, int *status, int options)
 {
 	pid_t waited;
+
+	/* Keep the grace-period reap pending even if shutdown sends SIGKILL. */
+	if (getpid() == wrapper_owner
+	    && group_pidfd_test != GROUP_PIDFD_DISABLED
+	    && pid == -tracked_group && options == WNOHANG) {
+		struct timespec now;
+
+		if (__real_clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+			_exit(97);
+		if (now.tv_sec < group_reap_release.tv_sec
+		    || (now.tv_sec == group_reap_release.tv_sec
+			&& now.tv_nsec < group_reap_release.tv_nsec)) {
+			pidfd_reap_delayed = 1;
+			return 0;
+		}
+	}
+
+	if (getpid() == wrapper_owner && pid < 0 && options == WNOHANG
+	    && reap_observation != GROUP_REAP_REAL) {
+		if ((reap_observation == GROUP_REAP_SLOW
+		     || reap_observation == GROUP_REAP_STILL_PENDING)
+		    && group_reap_elapsed_ms == 0) {
+			group_reap_elapsed_ms = 1000;
+			return 0;
+		}
+		if (reap_observation == GROUP_REAP_SLOW
+		    && group_reap_old_limit_checks < 2) {
+			/* Remain pending through the former deadline. */
+			++group_reap_old_limit_checks;
+			group_reap_elapsed_ms = 5000;
+			return 0;
+		}
+		if (reap_observation != GROUP_REAP_STILL_PENDING) {
+			siginfo_t child = { 0 };
+			int observed;
+
+			/* Make a zero observation stale without consuming the child. */
+			do {
+				observed = waitid(P_PGID, (id_t)-pid, &child,
+					WEXITED | WNOWAIT);
+			} while (observed < 0 && errno == EINTR);
+			if (observed < 0 || child.si_pid == 0)
+				_exit(97);
+			enum group_reap_observation scenario = reap_observation;
+
+			reap_observation = GROUP_REAP_REAL;
+			if (scenario == GROUP_REAP_SHORT
+			    || scenario == GROUP_REAP_LATE_OBSERVATION) {
+				group_reap_elapsed_ms = 999;
+				if (scenario == GROUP_REAP_LATE_OBSERVATION)
+					group_reap_elapsed_ms = 1400;
+				return __real_waitpid(pid, status, options);
+			}
+			group_reap_elapsed_ms =
+				scenario == GROUP_REAP_SLOW ? 6000 : 600000;
+		} else {
+			group_reap_elapsed_ms =
+				group_reap_elapsed_ms == 1000 ? 599999 : 600000;
+		}
+		return 0;
+	}
 
 	if (getpid() == wrapper_owner && pid < 0 && options == WNOHANG
 	    && atomic_exchange(&pause_group_reap_once, 0)) {
@@ -220,6 +403,12 @@ pid_t __wrap_waitpid(pid_t pid, int *status, int options)
 
 			(void)nanosleep(&pause, NULL);
 		}
+		extra_group_zeros = 2;
+	}
+	if (getpid() == wrapper_owner && pid < 0 && options == WNOHANG
+	    && extra_group_zeros > 0) {
+		--extra_group_zeros;
+		return 0;
 	}
 
 	if (getpid() == wrapper_owner && pid < 0 && options == WNOHANG
@@ -243,12 +432,33 @@ pid_t __wrap_waitpid(pid_t pid, int *status, int options)
 		return -1;
 	}
 	if (getpid() == wrapper_owner && pid > 0 && options == WNOHANG
-	    && stall_leader_reap)
-		return 0;
+	    && leader_reap_delay_ms > 0) {
+		if (group_reap_elapsed_ms == 0
+		    || leader_reap_delay_ms == 600000) {
+			group_reap_elapsed_ms = leader_reap_delay_ms;
+			return 0;
+		}
+		/* Synthetic time can advance before the actual exit. */
+		siginfo_t child = { 0 };
+		int observed;
+
+		do {
+			observed = waitid(P_PID, (id_t)pid, &child,
+				WEXITED | WNOWAIT);
+		} while (observed < 0 && errno == EINTR);
+		if (observed < 0 || child.si_pid != pid)
+			_exit(97);
+		leader_reap_delay_ms = 0;
+	}
 	waited = __real_waitpid(pid, status, options);
 	if (getpid() == wrapper_owner && track_group_lifetime
 	    && pid == tracked_group && waited == pid)
 		tracked_leader_reaped = 1;
+	if (getpid() == wrapper_owner
+	    && group_pidfd_test == GROUP_PIDFD_ESCALATE
+	    && pid == -tracked_group && waited > 0 && WIFSIGNALED(*status)
+	    && WTERMSIG(*status) == SIGKILL)
+		pidfd_child_killed = 1;
 	return waited;
 }
 
@@ -463,20 +673,42 @@ static void await_fixture_termination(void)
 		"wait for fixture SIGTERM");
 }
 
-/* Give the child work after the default SIGTERM action kills its leader. */
+/* Let the child clean up after TERM, or keep it alive to require SIGKILL. */
 static int fixture_cancel_tree(const char *marker)
 {
 	pid_t child = fork();
 
 	require(child >= 0, "fork delayed cleanup fixture");
 	if (child == 0) {
-		struct timespec pause = { 0, 30 * 1000 * 1000 };
+		struct timespec cleanup_delay = { 0, 30 * 1000 * 1000 };
 
+		if (marker == NULL) {
+			require(signal(SIGTERM, SIG_IGN) != SIG_ERR,
+				"ignore SIGTERM in the escalation fixture");
+			require(puts("ready") >= 0 && fflush(stdout) == 0,
+				"publish escalation fixture readiness");
+			for (;;)
+				pause();
+		}
 		await_fixture_termination();
-		require(nanosleep(&pause, NULL) == 0, "delay marker cleanup");
+		require(nanosleep(&cleanup_delay, NULL) == 0,
+			"delay marker cleanup");
 		require(unlink(marker) == 0, "remove cancellation marker");
 		return 0;
 	}
+	for (;;)
+		pause();
+}
+
+/* Move only the direct test child and wait for its stricter timeout. */
+static int fixture_moved_leader(void)
+{
+	pid_t parent_group = getpgid(getppid());
+
+	if (parent_group < 0 || setpgid(0, parent_group) < 0)
+		return 95;
+	printf("%ld\n", (long)getpid());
+	fflush(stdout);
 	for (;;)
 		pause();
 }
@@ -602,8 +834,10 @@ static int fixture(int argc, char *argv[], char *envp[])
 		await_fixture_termination();
 		return atoi(argv[3]);
 	}
-	if (strcmp(argv[2], "cancel-tree") == 0 && argc == 4)
-		return fixture_cancel_tree(argv[3]);
+	if (strcmp(argv[2], "cancel-tree") == 0 && (argc == 3 || argc == 4))
+		return fixture_cancel_tree(argc == 4 ? argv[3] : NULL);
+	if (strcmp(argv[2], "moved-leader") == 0)
+		return fixture_moved_leader();
 	if (strcmp(argv[2], "containment") == 0) {
 		int parent_signal = 0;
 		char *end;
@@ -1222,17 +1456,23 @@ static void test_group_setup_failure_descendants(
 /* Prove an uncontained group makes its owning manager process fail-stop. */
 static void test_termination_failure_fail_stop(
 	const char *self,
-	const char *pid_path)
+	const char *pid_path,
+	int failing_signal)
 {
+	int diagnostic_pipe[2];
 	pid_t supervisor;
 	pid_t descendant;
 	pid_t waited;
 	int descendant_status = 0;
 	int supervisor_status = 0;
 	char *pid_content;
+	char diagnostic[192];
+	char expected[96];
+	ssize_t diagnostic_count;
 
 	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
 		"enable test subreaper");
+	require(pipe(diagnostic_pipe) == 0, "create signal diagnostic pipe");
 	supervisor = fork();
 	require(supervisor >= 0, "fork containment supervisor");
 	if (supervisor == 0) {
@@ -1240,16 +1480,35 @@ static void test_termination_failure_fail_stop(
 		char *arguments[] = { (char *)self, "fixture", "orphan", NULL };
 		struct spawn_posix_result result;
 
+		(void)close(diagnostic_pipe[0]);
+		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
+			"redirect signal diagnostic");
+		(void)close(diagnostic_pipe[1]);
 		wrapper_owner = getpid();
-		fail_group_termination_once = 1;
+		fail_group_signal_once = failing_signal;
 		(void)spawn_posix_execute(
 			self, arguments, 0, empty_environment, "/",
 			SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 1000,
 			&result);
 		_exit(96);
 	}
+	require(close(diagnostic_pipe[1]) == 0,
+		"close signal diagnostic writer");
 	require(__real_waitpid(supervisor, &supervisor_status, 0) == supervisor,
 		"wait for containment supervisor");
+	diagnostic_count = read(diagnostic_pipe[0], diagnostic,
+		sizeof(diagnostic) - 1);
+	require(close(diagnostic_pipe[0]) == 0,
+		"close signal diagnostic reader");
+	require(diagnostic_count > 0, "signal failure wrote no diagnostic");
+	diagnostic[diagnostic_count] = '\0';
+	require(snprintf(expected, sizeof(expected),
+		"point=%s errno=%d exit_status=125\n",
+		failing_signal == SIGKILL ? "signal_group_sigkill"
+		: "signal_group_sigterm", EPERM) > 0,
+		"format injected signal diagnostic");
+	require(strstr(diagnostic, expected) != NULL,
+		"fail-stop diagnostic names the wrong signal or errno");
 	pid_content = read_file(pid_path);
 	descendant = (pid_t)strtol(pid_content, NULL, 10);
 	free(pid_content);
@@ -1269,15 +1528,20 @@ static void test_termination_failure_fail_stop(
 		&& WEXITSTATUS(supervisor_status) ==
 			CONTAINMENT_EXIT_STATUS,
 		"termination failure did not fail-stop supervisor");
+	/* When only SIGKILL fails, the preceding SIGTERM can end the group. */
 	require(waited == descendant && WIFSIGNALED(descendant_status)
-		&& WTERMSIG(descendant_status) == SIGKILL,
+		&& (WTERMSIG(descendant_status) == SIGKILL
+		    || (failing_signal == SIGKILL
+			&& WTERMSIG(descendant_status) == SIGTERM)),
 		"fail-stop did not kill the uncontained group");
 	do {
 		waited = __real_waitpid(-1, &descendant_status, 0);
 	} while (waited > 0 || (waited < 0 && errno == EINTR));
 	require(waited < 0 && errno == ECHILD,
 		"fail-stop left an adopted child unreaped");
-	pass("termination failure fail-stops group owner");
+	pass(failing_signal == SIGKILL
+		? "SIGKILL failure fail-stops group owner"
+		: "termination failure fail-stops group owner");
 }
 
 /* Prove an unexpected final leader-reap failure cannot resume the manager. */
@@ -1317,8 +1581,8 @@ static void test_reap_failure_fail_stop(void)
 	pass("leader reap failure fail-stops group owner");
 }
 
-/* Prove a killed but unreapable leader cannot block manager cancellation. */
-static void test_leader_reap_timeout_fail_stop(void)
+/* Exercise one slow leader and one that exhausts the common reap budget. */
+static void test_leader_reap_timeout(int stall)
 {
 	pid_t supervisor;
 	pid_t adopted;
@@ -1335,23 +1599,35 @@ static void test_leader_reap_timeout_fail_stop(void)
 		struct spawn_posix_result result;
 
 		wrapper_owner = getpid();
-		stall_leader_reap = 1;
-		(void)spawn_posix_execute(
+		alarm(5);
+		leader_reap_delay_ms = stall ? 600000 : 1500;
+		require(spawn_posix_execute(
 			"/bin/sleep", arguments, 0, empty_environment, "/",
-			0, NULL, 0, NULL, 10, &result);
-		_exit(96);
+			0, NULL, 0, NULL, 10, &result) == 0,
+			"reap a delayed leader after the command timeout");
+		require(result.kind == SPAWN_POSIX_TIMED_OUT,
+			"slow leader reap lost the timeout result");
+		group_reap_elapsed_ms = 0;
+		require(spawn_posix_execute(
+			"/bin/true", (char *[]) { "/bin/true", NULL }, 0,
+			empty_environment, "/", 0, NULL, 0, NULL, -1,
+			&result) == 0, "reuse manager after a slow timeout");
+		require_exited(&result, 0, "result after manager reuse");
+		_exit(0);
 	}
 	require(__real_waitpid(supervisor, &supervisor_status, 0) == supervisor,
 		"wait for leader-timeout supervisor");
 	require(WIFEXITED(supervisor_status)
-		&& WEXITSTATUS(supervisor_status) == CONTAINMENT_EXIT_STATUS,
-		"leader reap timeout did not fail-stop group owner");
+		&& WEXITSTATUS(supervisor_status)
+		   == (stall ? CONTAINMENT_EXIT_STATUS : 0),
+		"leader did not follow the common reap budget");
 	do {
 		adopted = __real_waitpid(-1, &adopted_status, 0);
 	} while (adopted > 0 || (adopted < 0 && errno == EINTR));
 	require(adopted < 0 && errno == ECHILD,
 		"leader reap timeout left an adopted child");
-	pass("leader reap timeout fail-stops without blocking cancellation");
+	pass(stall ? "pending leader fail-stops at ten minutes"
+		: "slow leader preserves timeout result and manager reuse");
 }
 
 /* Prove descendant-reap failure never retries a recycled process-group id. */
@@ -1360,14 +1636,19 @@ static void test_group_reap_failure_fail_stop(
 	const char *pid_path)
 {
 	int marker_pipe[2];
+	int diagnostic_pipe[2];
 	pid_t supervisor;
 	pid_t adopted;
 	int adopted_status;
 	int supervisor_status;
 	char marker;
 	ssize_t marker_count;
+	char diagnostic[192];
+	char expected[96];
+	ssize_t diagnostic_count;
 
 	require(pipe(marker_pipe) == 0, "create group-reap marker pipe");
+	require(pipe(diagnostic_pipe) == 0, "create fail-stop diagnostic pipe");
 	supervisor = fork();
 	require(supervisor >= 0, "fork group-reap supervisor");
 	if (supervisor == 0) {
@@ -1376,6 +1657,10 @@ static void test_group_reap_failure_fail_stop(
 		struct spawn_posix_result result;
 
 		(void)close(marker_pipe[0]);
+		(void)close(diagnostic_pipe[0]);
+		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
+			"redirect fail-stop diagnostic");
+		(void)close(diagnostic_pipe[1]);
 		wrapper_owner = getpid();
 		track_group_lifetime = 1;
 		tracked_group = -1;
@@ -1390,6 +1675,7 @@ static void test_group_reap_failure_fail_stop(
 		_exit(group_signal_after_reap ? 97 : 96);
 	}
 	require(close(marker_pipe[1]) == 0, "close group-reap marker writer");
+	require(close(diagnostic_pipe[1]) == 0, "close diagnostic writer");
 	require(__real_waitpid(supervisor, &supervisor_status, 0) == supervisor,
 		"wait for group-reap supervisor");
 	marker_count = read(marker_pipe[0], &marker, sizeof(marker));
@@ -1399,12 +1685,124 @@ static void test_group_reap_failure_fail_stop(
 	require(WIFEXITED(supervisor_status)
 		&& WEXITSTATUS(supervisor_status) == CONTAINMENT_EXIT_STATUS,
 		"descendant reap failure did not fail-stop group owner");
+	diagnostic_count = read(diagnostic_pipe[0], diagnostic,
+		sizeof(diagnostic) - 1);
+	require(close(diagnostic_pipe[0]) == 0, "close diagnostic reader");
+	require(diagnostic_count > 0, "fail-stop did not write a diagnostic");
+	diagnostic[diagnostic_count] = '\0';
+	require(snprintf(expected, sizeof(expected),
+		"point=reap_group errno=%d exit_status=125\n", EIO) > 0,
+		"format injected reap diagnostic");
+	require(strstr(diagnostic, expected) != NULL,
+		"fail-stop diagnostic lost the reap point or errno");
 	do {
 		adopted = __real_waitpid(-1, &adopted_status, 0);
 	} while (adopted > 0 || (adopted < 0 && errno == EINTR));
 	require(adopted < 0 && errno == ECHILD,
 		"descendant reap failure left an adopted child");
 	pass("descendant reap failure retires group identity before fail-stop");
+}
+
+/* Exercise slow recovery, a stale observation and an exhausted hard limit. */
+static void test_group_reap_at_deadline(
+	const char *self,
+	const char *pid_path,
+	enum group_reap_observation observation)
+{
+	pid_t supervisor;
+	pid_t adopted;
+	int diagnostic_pipe[2];
+	int status;
+	char diagnostic[512];
+	ssize_t diagnostic_count;
+	const int child_ready = observation != GROUP_REAP_STILL_PENDING;
+
+	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+		"enable final-reap test subreaper");
+	require(pipe(diagnostic_pipe) == 0, "capture normal-reap diagnostic");
+	supervisor = fork();
+	require(supervisor >= 0, "fork final-reap supervisor");
+	if (supervisor == 0) {
+		char *empty_environment[] = { NULL };
+		char *arguments[] = { (char *)self, "fixture", "orphan", NULL };
+		struct spawn_posix_result result;
+
+		alarm(5);
+		(void)close(diagnostic_pipe[0]);
+		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
+			"redirect normal-reap diagnostic");
+		(void)close(diagnostic_pipe[1]);
+		/* fork preserves the cache but not the kernel's subreaper flag. */
+		require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+			"enable supervisor subreaper for final reap");
+		wrapper_owner = getpid();
+		reap_observation = observation;
+		require(spawn_posix_execute(
+			self, arguments, 0, empty_environment, "/",
+			SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, -1,
+			&result) == 0, "return the completed request");
+		require_exited(&result, 0, "preserve leader exit at reap deadline");
+		require(group_reap_elapsed_ms > 0,
+			"exercise the injected reap delay");
+		require(__real_waitpid(-1, &status, WNOHANG) < 0
+			&& errno == ECHILD, "final probe must reap its child");
+		_exit(0);
+	}
+	require(close(diagnostic_pipe[1]) == 0, "close normal-reap writer");
+	require(__real_waitpid(supervisor, &status, 0) == supervisor,
+		"wait for final-reap supervisor");
+	/* A fail-stopped supervisor may hand its remaining child to this test. */
+	do {
+		int adopted_status;
+
+		adopted = __real_waitpid(-1, &adopted_status, 0);
+	} while (adopted > 0 || (adopted < 0 && errno == EINTR));
+	require(adopted < 0 && errno == ECHILD, "clear final-reap fixture");
+	require(WIFEXITED(status), "final-reap supervisor exited normally");
+	diagnostic_count = read(diagnostic_pipe[0], diagnostic,
+		sizeof(diagnostic) - 1);
+	require(close(diagnostic_pipe[0]) == 0, "close normal-reap reader");
+	require(diagnostic_count >= 0, "read normal-reap diagnostics");
+	diagnostic[diagnostic_count] = '\0';
+	if (child_ready) {
+		if (WEXITSTATUS(status) != 0)
+			fputs(diagnostic, stderr);
+		require(WEXITSTATUS(status) == 0,
+			"normal reap discarded a successful request");
+	} else {
+		require(WEXITSTATUS(status) == CONTAINMENT_EXIT_STATUS,
+			"still-pending group did not fail-stop at deadline");
+	}
+	if (observation == GROUP_REAP_SHORT) {
+		require(diagnostic_count == 0, "short reap wrote a warning");
+		pass("normal reap below one second stays quiet");
+	} else if (observation == GROUP_REAP_LATE_OBSERVATION) {
+		require(strstr(diagnostic,
+			"reap_group complete elapsed_ms=1400") != NULL
+			&& strstr(diagnostic, "reap_group waiting") == NULL,
+			"log completion after a late first observation");
+		pass("late completion records elapsed time without waiting");
+	} else if (observation == GROUP_REAP_SLOW) {
+		require(strstr(diagnostic,
+			"reap_group waiting elapsed_ms=1000") != NULL
+			&& strstr(diagnostic, "reap_group pid=") != NULL,
+			"log the one-second warning and pending process");
+		require(strstr(diagnostic,
+			"reap_group complete elapsed_ms=6000") != NULL,
+			"log the actual slow reap duration");
+		pass("normal reap warns at one second and completes at six");
+	} else if (child_ready) {
+		require(strstr(diagnostic,
+			"reap_group complete elapsed_ms=600000") != NULL,
+			"log the successful final drain");
+		pass("stale zero at deadline is retried and child is reaped");
+	} else {
+		require(strstr(diagnostic,
+			"reap_group timeout elapsed_ms=600000") != NULL
+			&& strstr(diagnostic, "reap_group pid=") != NULL,
+			"log the ten-minute reap limit and pending process");
+		pass("normal reap fails closed at ten minutes");
+	}
 }
 
 struct threaded_execution {
@@ -1617,6 +2015,8 @@ static void run_threaded_reaping(
 	free(contents);
 	require(descendant > 0 && kill(descendant, 0) == 0,
 		"reaping fixture has no unreaped descendant");
+	/* Cancellation gets its own second even after a long normal reap. */
+	(void)nanosleep(&(struct timespec) { 1, 200 * 1000 * 1000 }, NULL);
 	if (stall) {
 		spawn_posix_terminate_current();
 		_exit(96);
@@ -1673,7 +2073,9 @@ static void test_threaded_reaping(const char *self, const char *pid_path)
 }
 
 /* Drive the shutdown hook after an unlimited request reaches its TERM wait. */
-static void run_threaded_cancellation(struct threaded_execution *execution)
+static void run_threaded_cancellation(
+	struct threaded_execution *execution,
+	enum group_pidfd_test pidfd_test)
 {
 	pthread_t executor;
 
@@ -1681,6 +2083,13 @@ static void run_threaded_cancellation(struct threaded_execution *execution)
 	/* fork copies the core cache, but not the kernel's subreaper setting. */
 	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
 		"enable cancellation supervisor subreaper");
+	if (pidfd_test != GROUP_PIDFD_DISABLED) {
+		wrapper_owner = getpid();
+		track_group_lifetime = 1;
+		tracked_group = -1;
+		tracked_leader_reaped = 0;
+		group_pidfd_test = pidfd_test;
+	}
 	require(pthread_create(&executor, NULL, run_threaded_execution,
 		execution) == 0, "start cancellation executor");
 	wait_for_fixture_output(execution->output_path);
@@ -1690,10 +2099,25 @@ static void run_threaded_cancellation(struct threaded_execution *execution)
 		&& execution->result.kind == SPAWN_POSIX_SIGNALED
 		&& execution->result.signal_number == SIGTERM,
 		"cancelled request returned without the SIGTERM result");
+	if (pidfd_test != GROUP_PIDFD_DISABLED) {
+		require(pidfd_term_seen, "cancellation missed group pidfd TERM");
+		require(tracked_leader_reaped, "cancellation left leader unreaped");
+		require(pidfd_kill_after_reap, "group pidfd missed escalation");
+		require(pidfd_reap_delayed,
+			"group wait missed the injected delay");
+	}
+	if (pidfd_test == GROUP_PIDFD_ESCALATE) {
+		require(!kill_at_reaped_leader,
+			"SIGKILL targeted the already reaped leader PID");
+		require(pidfd_child_killed,
+			"group pidfd did not reap the killed child");
+	}
 }
 
 /* Isolate the permanently closed fork gate and detect abandoned children. */
-static void test_threaded_cancellation(struct threaded_execution *execution)
+static void test_threaded_cancellation(
+	struct threaded_execution *execution,
+	enum group_pidfd_test pidfd_test)
 {
 	pid_t supervisor;
 	int status;
@@ -1704,7 +2128,7 @@ static void test_threaded_cancellation(struct threaded_execution *execution)
 	supervisor = fork();
 	require(supervisor >= 0, "fork cancellation supervisor");
 	if (supervisor == 0) {
-		run_threaded_cancellation(execution);
+		run_threaded_cancellation(execution, pidfd_test);
 		_exit(0);
 	}
 	require(__real_waitpid(supervisor, &status, 0) == supervisor,
@@ -1728,9 +2152,9 @@ static void test_cancellation(const char *self, const char *pid_path)
 	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
 		"enable cancellation recovery subreaper");
 	execution.fixture_argument = "0";
-	test_threaded_cancellation(&execution);
+	test_threaded_cancellation(&execution, GROUP_PIDFD_DISABLED);
 	execution.fixture_argument = "37";
-	test_threaded_cancellation(&execution);
+	test_threaded_cancellation(&execution, GROUP_PIDFD_DISABLED);
 	pass("cooperative cancellation reports SIGTERM for any exit status");
 
 	/* The syscall wrapper rejects pidfd_send_signal with ENOSYS. */
@@ -1740,10 +2164,109 @@ static void test_cancellation(const char *self, const char *pid_path)
 	require(fd >= 0 && close(fd) == 0, "create cancellation marker");
 	execution.fixture = "cancel-tree";
 	execution.fixture_argument = marker;
-	test_threaded_cancellation(&execution);
+	test_threaded_cancellation(&execution, GROUP_PIDFD_DISABLED);
 	require(access(marker, F_OK) < 0 && errno == ENOENT,
 		"numeric group fallback interrupted descendant cleanup");
 	pass("numeric group fallback preserves descendant cleanup grace");
+}
+
+/* Exercise group-pidfd cleanup after reaping the leader in the TERM grace. */
+static void test_pidfd_cancellation(const char *self, const char *pid_path)
+{
+	struct threaded_execution execution = {
+		.self = self, .fixture = "cancel-tree", .output_path = pid_path,
+		.timeout_ms = -1
+	};
+	char marker[PATH_MAX];
+	int fd;
+
+	require(snprintf(marker, sizeof(marker), "%s.cleanup", pid_path)
+		< (int)sizeof(marker), "construct pidfd cleanup marker path");
+	fd = open(marker, O_WRONLY | O_CREAT | O_EXCL, 0600);
+	require(fd >= 0 && close(fd) == 0, "create pidfd cleanup marker");
+	execution.fixture_argument = marker;
+	test_threaded_cancellation(&execution, GROUP_PIDFD_DELAY_REAP);
+	require(access(marker, F_OK) < 0 && errno == ENOENT,
+		"pidfd cancellation interrupted descendant cleanup");
+	pass("pidfd cancellation waits through a slow group reap");
+
+	execution.fixture_argument = NULL;
+	test_threaded_cancellation(&execution, GROUP_PIDFD_ESCALATE);
+	pass("pidfd escalation never signals the reaped leader PID");
+}
+
+/* Prove a failed clock is reported as such and not as an expired limit. */
+static void test_clock_failure(
+	const char *self,
+	const char *pid_path,
+	int shutdown,
+	int failing_read)
+{
+	struct threaded_execution execution = {
+		.self = self, .fixture = shutdown ? "tree" : "orphan",
+		.output_path = pid_path, .timeout_ms = -1
+	};
+	int diagnostic_pipe[2];
+	pid_t supervisor;
+	int status;
+	char diagnostic[192];
+	char expected[96];
+	ssize_t diagnostic_count;
+
+	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+		"enable clock-failure recovery subreaper");
+	require(unlink(pid_path) == 0 || errno == ENOENT,
+		"reset clock-failure pid file");
+	require(pipe(diagnostic_pipe) == 0, "create clock diagnostic pipe");
+	supervisor = fork();
+	require(supervisor >= 0, "fork clock-failure supervisor");
+	if (supervisor == 0) {
+		pthread_t executor;
+
+		alarm(6);
+		(void)close(diagnostic_pipe[0]);
+		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
+			"redirect clock diagnostic");
+		(void)close(diagnostic_pipe[1]);
+		if (shutdown) {
+			require(pthread_create(&executor, NULL,
+				run_threaded_execution, &execution) == 0,
+				"start clock-failure executor");
+			wait_for_fixture_output(pid_path);
+			fail_clock_read = failing_read;
+			spawn_posix_terminate_current();
+		} else {
+			require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
+				"enable clock-failure supervisor subreaper");
+			wrapper_owner = getpid();
+			/* Keep the group pending at the failing clock read. */
+			extra_group_zeros = 2;
+			fail_clock_read = failing_read;
+			(void)run_threaded_execution(&execution);
+		}
+		_exit(96);
+	}
+	require(close(diagnostic_pipe[1]) == 0,
+		"close clock diagnostic writer");
+	require(__real_waitpid(supervisor, &status, 0) == supervisor,
+		"wait for clock-failure supervisor");
+	diagnostic_count = read(diagnostic_pipe[0], diagnostic,
+		sizeof(diagnostic) - 1);
+	require(close(diagnostic_pipe[0]) == 0,
+		"close clock diagnostic reader");
+	require(diagnostic_count > 0, "clock failure wrote no diagnostic");
+	diagnostic[diagnostic_count] = '\0';
+	/* Recovery ends only after the fail-stop has killed the whole group. */
+	(void)recover_adopted_children();
+	require(WIFEXITED(status)
+		&& WEXITSTATUS(status) == CONTAINMENT_EXIT_STATUS,
+		"clock failure did not fail-stop supervisor");
+	require(snprintf(expected, sizeof(expected),
+		"point=%s errno=%d exit_status=125\n",
+		shutdown ? "shutdown_reap_clock" : "reap_clock", EIO) > 0,
+		"format injected clock diagnostic");
+	require(strstr(diagnostic, expected) != NULL,
+		"fail-stop diagnostic lost the clock errno");
 }
 
 static void test_timeout_group(
@@ -1768,6 +2291,33 @@ static void test_timeout_group(
 	require(kill(descendant, 0) < 0 && errno == ESRCH,
 		"timeout descendant survived");
 	pass("timeout kills and reaps request group");
+}
+
+/* Verify a timed-out direct child is collected by its PID. */
+static void test_timeout_moved_leader(const char *self, const char *pid_path)
+{
+	char *empty_environment[] = { NULL };
+	char *arguments[] = { (char *)self, "fixture", "moved-leader", NULL };
+	struct spawn_posix_result result;
+	char *contents;
+	pid_t leader;
+	int status;
+
+	alarm(5);
+	require(spawn_posix_execute(
+		self, arguments, 0, empty_environment, "/",
+		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 500,
+		&result) == 0,
+		"execute timeout fixture with a moved leader");
+	require(result.kind == SPAWN_POSIX_TIMED_OUT, "classify moved timeout");
+	contents = read_file(pid_path);
+	leader = (pid_t)strtol(contents, NULL, 10);
+	free(contents);
+	require(leader > 0, "moved leader did not publish its PID");
+	require(__real_waitpid(leader, &status, WNOHANG) < 0 && errno == ECHILD,
+		"moved leader was not collected");
+	(void)alarm(0);
+	pass("timeout kills and reaps the direct child by PID");
 }
 
 static void test_success_group_cleanup(
@@ -1864,12 +2414,21 @@ int main(int argc, char *argv[], char *envp[])
 	test_exit_and_signal(self);
 	test_error_pipe_duplication(self);
 	test_exec_failure(self);
-	test_termination_failure_fail_stop(self, pid_path);
+	test_termination_failure_fail_stop(self, pid_path, SIGTERM);
+	test_termination_failure_fail_stop(self, pid_path, SIGKILL);
 	require(unlink(pid_path) == 0, "reset fail-stop pid file");
 	test_reap_failure_fail_stop();
-	test_leader_reap_timeout_fail_stop();
+	test_leader_reap_timeout(0);
+	test_leader_reap_timeout(1);
 	test_group_reap_failure_fail_stop(self, pid_path);
 	require(unlink(pid_path) == 0, "reset group-reap pid file");
+	test_group_reap_at_deadline(self, pid_path, GROUP_REAP_SHORT);
+	test_group_reap_at_deadline(
+		self, pid_path, GROUP_REAP_LATE_OBSERVATION);
+	test_group_reap_at_deadline(self, pid_path, GROUP_REAP_SLOW);
+	test_group_reap_at_deadline(self, pid_path, GROUP_REAP_STALE_ZERO);
+	test_group_reap_at_deadline(self, pid_path, GROUP_REAP_STILL_PENDING);
+	require(unlink(pid_path) == 0, "reset final-reap pid file");
 	test_interrupted_group_setup_reap();
 	test_group_setup_failure_descendants(self, pid_path);
 	require(unlink(pid_path) == 0, "reset group setup descendant pid file");
@@ -1879,11 +2438,22 @@ int main(int argc, char *argv[], char *envp[])
 	test_stream_nofollow(self, symlink_path);
 	test_timeout_group(self, pid_path);
 	require(unlink(pid_path) == 0, "reset descendant pid file");
+	test_timeout_moved_leader(self, pid_path);
+	require(unlink(pid_path) == 0, "reset leader pid file");
 	test_success_group_cleanup(self, pid_path);
 	test_child_signal_dispositions(fifo_path);
 	test_threaded_group_publication(self, pid_path);
 	test_threaded_reaping(self, pid_path);
 	test_cancellation(self, pid_path);
+	test_pidfd_cancellation(self, pid_path);
+	/* Shutdown reads at entry, for the grace and for both deadlines. */
+	test_clock_failure(self, pid_path, 1, 1);
+	test_clock_failure(self, pid_path, 1, 4);
+	pass("shutdown clock failure keeps its errno");
+	/* The request start is read first, then the reap start and its age. */
+	test_clock_failure(self, pid_path, 0, 2);
+	test_clock_failure(self, pid_path, 0, 3);
+	pass("reap clock failure keeps its errno");
 
 	require(close(inherited_fd) == 0 && close(source_fd) == 0,
 		"close descriptor fixture");
