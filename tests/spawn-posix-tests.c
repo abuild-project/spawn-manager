@@ -333,19 +333,20 @@ pid_t __wrap_waitpid(pid_t pid, int *status, int options)
 	    && group_pidfd_test != GROUP_PIDFD_DISABLED
 	    && pid == -tracked_group && options == WNOHANG
 	    && atomic_load(&group_pidfd_elapsed_ms) == 0) {
+		pidfd_reap_delayed = 1;
 		if (group_pidfd_test == GROUP_PIDFD_DELAY_REAP) {
 			siginfo_t child = { 0 };
-			int observed;
 
-			/* Wait for TERM cleanup before delaying the reap. */
-			do {
-				observed = waitid(P_PGID, (id_t)-pid,
-					&child, WEXITED | WNOWAIT);
-			} while (observed < 0 && errno == EINTR);
-			if (observed < 0 || child.si_pid == 0)
+			/*
+			 * Hold the grace open until TERM cleanup ends. Return
+			 * at once so that an early SIGKILL still interrupts it.
+			 */
+			if (waitid(P_PGID, (id_t)-pid, &child,
+					WEXITED | WNOHANG | WNOWAIT) < 0)
 				_exit(97);
+			if (child.si_pid == 0)
+				return 0;
 		}
-		pidfd_reap_delayed = 1;
 		atomic_store(&group_pidfd_elapsed_ms, 400);
 		return 0;
 	}
