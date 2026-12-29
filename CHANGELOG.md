@@ -16,6 +16,15 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-29
+
+### Fixed
+
+- Timing-sensitive tests no longer fail by chance on slow or busy hosts. A
+  build that runs the test suite could stop there, most often with
+  `No call failed` in the pool depletion test. The library, the manager and
+  the protocol are unchanged.
+
 ## [0.3.3] - 2026-12-27
 
 ### Fixed
