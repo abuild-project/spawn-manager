@@ -111,9 +111,12 @@ caller and the dedicated process manager.
   `feat`, `fix`, `perf`, `refactor` and `test`, with an optional narrow scope.
 - Reserve `fix` for released user-visible behavior. Corrections within an
   unreleased series use the type which describes the resulting change.
-- Keep subjects at 50 characters or fewer and body lines at 72 characters or
-  fewer. Use the body to explain motivation, behavior and important evidence;
-  keep each commit bisect-clean.
+- For all commits, including merge commits, keep subjects at 50 characters
+  or fewer and each body line at 72 characters or fewer. Use the body to
+  explain motivation, behavior and important evidence. Keep each commit
+  bisect-clean.
+- Before merging, check the exact merge commit message against both limits.
+  Count any pull request number in the final subject.
 - Wrap body prose into balanced paragraphs rather than leaving dangling words.
   Re-check every message against its final diff after rebases and fixups.
 - Spawn Manager is an Abuild dependency repository, so commit messages omit
