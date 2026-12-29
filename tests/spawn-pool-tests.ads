@@ -91,7 +91,7 @@ package Spawn.Pool.Tests is
    --  Verify Pid_Setup receives the long-lived manager PID.
 
    procedure Pool_Depleted;
-   --  Verify exception handling if pool is depleted.
+   --  Verify exact full-pool rejection and reuse once the leases are released.
 
    procedure Protocol_Failure_Poisons_Pool;
    --  Verify a manager which reports protocol failure is never reused.
