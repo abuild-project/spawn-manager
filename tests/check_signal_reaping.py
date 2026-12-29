@@ -34,12 +34,10 @@ PR_SET_CHILD_SUBREAPER = 36
 WORKER_IMPORTS = """import json, os, signal
 from pathlib import Path
 """
-GRACEFUL_WORKER = """import time
-
+GRACEFUL_WORKER = """
 def cleanup(signum, frame):
-    # Give a shell leader time to exit before its child removes the marker.
-    time.sleep(0.03)
-    Path('cleanup.marker').unlink()
+    # Leave the scheduling budget for delivering SIGTERM to this process.
+    os.unlink('cleanup.marker')
     raise SystemExit(0)
 
 signal.signal(signal.SIGTERM, cleanup)

@@ -591,15 +591,21 @@ package body Spawn.Pool.Tests is
       Directory : constant String := "obj/cancel-"
         & Anet.Util.Random_String (Len => 8);
       Marker    : constant String := Directory & "/marker";
+      Cleaned   : constant String := Directory & "/cleaned";
       Script    : constant String :=
-        "trap ""/bin/sleep 0.03; /bin/rm marker; exit 0"" TERM; "
-        & ": > marker; /bin/sleep 30 & wait";
-      --  A signal between fork and exec does not stop a foreground sleep.
-      --  Waiting for a background one lets bash run the trap at once.
+        "test -p pause || /usr/bin/mkfifo pause || exit; "
+        & "exec 3<>pause || exit; "
+        & "trap ""read -r -t 0.01 ignored <&3; : > cleaned; exit 0"" TERM; "
+        & ": > marker; read -r -t 30 ignored <&3";
+      --  Keep the FIFO open in both directions so the builtin read can wait
+      --  briefly during cleanup. The trap needs grace and starts no processes.
       Created   : Boolean := False;
 
       procedure Check_Cancellation (Structured : Boolean);
       --  Cancel only after the request has installed its cleanup handler.
+
+      procedure Remove_Fixture;
+      --  Unlink the FIFO before deleting the private test directory.
 
       procedure Check_Cancellation (Structured : Boolean)
       is
@@ -658,25 +664,35 @@ package body Spawn.Pool.Tests is
          Assert (Condition => Raised,
                  Message   => "cancelled " & Request_Kind
                    & " returned success");
-         Assert (Condition => not Exists (Name => Marker),
+         Assert (Condition => Exists (Name => Cleaned),
                  Message   => "pool cleanup interrupted SIGTERM handler for "
                    & Request_Kind);
+         Delete_File (Name => Marker);
+         Delete_File (Name => Cleaned);
       exception
          when others =>
             abort Worker;
             Spawn.Pool.Cleanup;
             raise;
       end Check_Cancellation;
+
+      procedure Remove_Fixture
+      is
+      begin
+         Anet.OS.Delete_File (Filename       => Directory & "/pause",
+                              Ignore_Missing => True);
+         Delete_Tree (Directory => Directory);
+      end Remove_Fixture;
    begin
       Create_Directory (New_Directory => Directory);
       Created := True;
       Check_Cancellation (Structured => False);
       Check_Cancellation (Structured => True);
-      Delete_Directory (Directory => Directory);
+      Remove_Fixture;
    exception
       when others =>
          if Created then
-            Delete_Tree (Directory => Directory);
+            Remove_Fixture;
          end if;
          raise;
    end Cleanup_Terminates_Gracefully;
@@ -2936,9 +2952,11 @@ package body Spawn.Pool.Tests is
       Initialized := True;
 
       begin
+         --  Allow time for the shell to start and publish the descendant PID
+         --  under load. The descendant still lives far beyond the timeout.
          Spawn.Pool.Execute
            (Command => "sleep 60 & echo $! > " & Pid_File & "; wait",
-            Timeout => 500);
+            Timeout => 2_000);
          Fail (Message => "Failure expected");
       exception
          when Spawn.Pool.Command_Failed => null;

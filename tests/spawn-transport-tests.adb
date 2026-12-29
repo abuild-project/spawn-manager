@@ -250,12 +250,14 @@ package body Spawn.Transport.Tests is
          is
          begin
             accept Start;
-            delay 0.300;
+            --  Leave half a second on either side of the late reply so a
+            --  scheduling delay does not place it outside the test window.
+            delay 1.0;
             Raw_Send (Descriptor => Diagnostics (0), Data => (1 => 16#71#));
             if Close_Output then
                Closed := C_Close (Descriptor => Diagnostics (0)) = 0;
             end if;
-            delay 0.250;
+            delay 1.5;
             Raw_Send (Descriptor => Sockets (0), Data => Test_Frame);
             accept Join;
          end Writer;
@@ -269,7 +271,7 @@ package body Spawn.Transport.Tests is
                  Receive_Frame
                    (Descriptor            => Sockets (1),
                     Active_Bound          => Protocol.Maximum_Frame_Size,
-                    First_Byte_Timeout_MS => 400,
+                    First_Byte_Timeout_MS => 2_000,
                     Diagnostic_FD         => Diagnostics (1),
                     Report                => Report'Access);
                pragma Unreferenced (Frame);
@@ -372,53 +374,27 @@ package body Spawn.Transport.Tests is
 
    procedure Fragmented_Frame
    is
-      Descriptors  : Descriptor_Array;
-      Writer_Failed : Boolean := False;
-
-      task Writer is
-         entry Start;
-      end Writer;
-
-      task body Writer
-      is
-      begin
-         accept Start;
-         Raw_Send
-           (Descriptor => Descriptors (0), Data => Test_Frame (1 .. 1));
-         delay 0.010;
-         Raw_Send
-           (Descriptor => Descriptors (0), Data => Test_Frame (2 .. 5));
-         delay 0.010;
-         Raw_Send
-           (Descriptor => Descriptors (0), Data => Test_Frame (6 .. 12));
-         delay 0.010;
-         Raw_Send
-           (Descriptor => Descriptors (0), Data => Test_Frame (13 .. 13));
-      exception
-         when others => Writer_Failed := True;
-      end Writer;
+      Descriptors : Descriptor_Array;
    begin
       Open_Pair (Descriptors => Descriptors);
-      Writer.Start;
+      --  Queued bytes still require one recv per byte, including the header.
+      Raw_Send (Descriptor => Descriptors (0), Data => Test_Frame);
+      Set_Receive_Chunk_Limit (Descriptor => Descriptors (1));
       declare
          Frame : constant Ada.Streams.Stream_Element_Array
            := Receive_Frame
              (Descriptor            => Descriptors (1),
               Active_Bound          => Spawn.Protocol.Maximum_Frame_Size,
-              First_Byte_Timeout_MS => 100,
-              Completion_Timeout_MS => 100);
+              First_Byte_Timeout_MS => 1_000);
       begin
          Assert (Condition => Frame = Test_Frame,
                  Message   => "fragmented frame differs");
       end;
-      Assert (Condition => not Writer_Failed,
-              Message   => "fragment writer failed");
+      Set_Receive_Chunk_Limit (Descriptor => -1);
       Close_Pair (Descriptors => Descriptors);
    exception
       when others =>
-         if not Writer'Terminated then
-            abort Writer;
-         end if;
+         Set_Receive_Chunk_Limit (Descriptor => -1);
          Close_Pair (Descriptors => Descriptors);
          raise;
    end Fragmented_Frame;

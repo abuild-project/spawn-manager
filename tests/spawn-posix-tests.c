@@ -84,7 +84,7 @@ static int tracked_leader_reaped;
 /* Set before starting the executor; signal observations share its lock. */
 static enum group_pidfd_test group_pidfd_test;
 static int emulated_group_pidfd = -1;
-static struct timespec group_reap_release;
+static atomic_int group_pidfd_elapsed_ms;
 static int pidfd_term_seen;
 static int pidfd_reap_delayed;
 static int pidfd_kill_after_reap;
@@ -212,17 +212,8 @@ int __wrap_setpgid(pid_t pid, pid_t group)
 /* Use real signals for the controlled group, bypassing numeric-PID tracking. */
 static int signal_test_group(int signal)
 {
-	if (signal == SIGTERM) {
+	if (signal == SIGTERM)
 		pidfd_term_seen = 1;
-		if (__real_clock_gettime(CLOCK_MONOTONIC,
-				&group_reap_release) < 0)
-			_exit(97);
-		group_reap_release.tv_nsec += 400 * 1000 * 1000L;
-		if (group_reap_release.tv_nsec >= 1000000000L) {
-			++group_reap_release.tv_sec;
-			group_reap_release.tv_nsec -= 1000000000L;
-		}
-	}
 	if (signal == SIGKILL && tracked_leader_reaped)
 		pidfd_kill_after_reap = 1;
 	return __real_kill(-tracked_group, signal);
@@ -311,11 +302,15 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time)
 	result = __real_clock_gettime(clock, time);
 	if (result == 0 && clock == CLOCK_MONOTONIC
 	    && getpid() == wrapper_owner) {
-		if (group_reap_elapsed_ms > 0) {
+		int pidfd_active = group_pidfd_test != GROUP_PIDFD_DISABLED;
+		int elapsed_ms = pidfd_active
+			? atomic_load(&group_pidfd_elapsed_ms)
+			: group_reap_elapsed_ms;
+
+		if (pidfd_active || elapsed_ms > 0) {
 			*time = group_reap_clock_base;
-			time->tv_sec += group_reap_elapsed_ms / 1000;
-			time->tv_nsec +=
-				(group_reap_elapsed_ms % 1000) * 1000000L;
+			time->tv_sec += elapsed_ms / 1000;
+			time->tv_nsec += (elapsed_ms % 1000) * 1000000L;
 			if (time->tv_nsec >= 1000000000L) {
 				++time->tv_sec;
 				time->tv_nsec -= 1000000000L;
@@ -333,20 +328,27 @@ pid_t __wrap_waitpid(pid_t pid, int *status, int options)
 {
 	pid_t waited;
 
-	/* Keep the grace-period reap pending even if shutdown sends SIGKILL. */
+	/* Expire the test grace after the executor reaches group reaping. */
 	if (getpid() == wrapper_owner
 	    && group_pidfd_test != GROUP_PIDFD_DISABLED
-	    && pid == -tracked_group && options == WNOHANG) {
-		struct timespec now;
+	    && pid == -tracked_group && options == WNOHANG
+	    && atomic_load(&group_pidfd_elapsed_ms) == 0) {
+		pidfd_reap_delayed = 1;
+		if (group_pidfd_test == GROUP_PIDFD_DELAY_REAP) {
+			siginfo_t child = { 0 };
 
-		if (__real_clock_gettime(CLOCK_MONOTONIC, &now) < 0)
-			_exit(97);
-		if (now.tv_sec < group_reap_release.tv_sec
-		    || (now.tv_sec == group_reap_release.tv_sec
-			&& now.tv_nsec < group_reap_release.tv_nsec)) {
-			pidfd_reap_delayed = 1;
-			return 0;
+			/*
+			 * Hold the grace open until TERM cleanup ends. Return
+			 * at once so that an early SIGKILL still interrupts it.
+			 */
+			if (waitid(P_PGID, (id_t)-pid, &child,
+					WEXITED | WNOHANG | WNOWAIT) < 0)
+				_exit(97);
+			if (child.si_pid == 0)
+				return 0;
 		}
+		atomic_store(&group_pidfd_elapsed_ms, 400);
+		return 0;
 	}
 
 	if (getpid() == wrapper_owner && pid < 0 && options == WNOHANG
@@ -2089,6 +2091,10 @@ static void run_threaded_cancellation(
 		tracked_group = -1;
 		tracked_leader_reaped = 0;
 		group_pidfd_test = pidfd_test;
+		/* Freeze the grace clock until the leader is reaped. */
+		require(__real_clock_gettime(CLOCK_MONOTONIC,
+			&group_reap_clock_base) == 0,
+			"initialize group pidfd clock");
 	}
 	require(pthread_create(&executor, NULL, run_threaded_execution,
 		execution) == 0, "start cancellation executor");
