@@ -14,6 +14,11 @@ invoking host user. Its root filesystem is read-only, its network is disabled
 by default after the image build, and the repository is mounted read-write at
 `/work`. GitHub Actions and local development use the same entry point.
 
+Trixie CI runs the release-tag check and complete test suite on x86-64 and
+native ARM64 GitHub-hosted runners. The `ARM64 build and unit tests` job
+checks for `aarch64` before running the helper with
+`DOCKER_PLATFORM=linux/arm64`.
+
 Run the complete build and test sequence from the Spawn Manager repository
 root:
 

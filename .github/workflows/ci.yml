@@ -25,17 +25,20 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Check out Spawn Manager
+      - &checkout
+        name: Check out Spawn Manager
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Verify maintained release-tag policy
+      - &verify-release-tags
+        name: Verify maintained release-tag policy
         shell: bash
         run: .github/ci/test-maintained-tags.sh
 
-      - name: Build Spawn Manager and run its unit tests
+      - &build-and-test
+        name: Build Spawn Manager and run its unit tests
         shell: bash
         run: |
           .github/ci/run /bin/sh -c '
@@ -45,3 +48,22 @@ jobs:
             make -j8 all spawn_tests
             make tests
           '
+
+  arm64-build-and-test:
+    name: ARM64 build and unit tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      DOCKER_PLATFORM: linux/arm64
+
+    steps:
+      - name: Verify native ARM64 runner
+        shell: bash
+        run: |
+          machine=$(uname -m)
+          printf 'Runner architecture: %s\n' "$machine"
+          test "$machine" = aarch64
+
+      - *checkout
+      - *verify-release-tags
+      - *build-and-test
