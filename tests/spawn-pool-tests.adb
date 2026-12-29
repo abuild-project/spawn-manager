@@ -2261,41 +2261,144 @@ package body Spawn.Pool.Tests is
 
    procedure Pool_Depleted
    is
-      Task_Array : array (1 .. 8) of Executor;
-      Result     : Boolean := True;
+      use Ada.Real_Time;
+      use type Ada.Exceptions.Exception_Id;
+
+      Manager_Count : constant Positive := 4;
+      Caller_Count  : constant Positive := 2 * Manager_Count;
+      No_Manager    : constant String :=
+        "No free spawn manager available, increase the pool size";
+
+      type Call_Result is (Completed, Depleted, Unexpected);
+
+      protected Attempts is
+         procedure Record_Attempt (Leased : Boolean);
+         --  Count one caller after its lease acquisition attempt.
+
+         entry Wait_For_All (Granted : out Natural);
+         --  Keep the leases held until every caller has attempted acquisition.
+
+      private
+         Attempted : Natural := 0;
+         Leases    : Natural := 0;
+      end Attempts;
+
+      protected body Attempts is
+         procedure Record_Attempt (Leased : Boolean)
+         is
+         begin
+            Attempted := Attempted + 1;
+            if Leased then
+               Leases := Leases + 1;
+            end if;
+         end Record_Attempt;
+
+         entry Wait_For_All (Granted : out Natural)
+           when Attempted = Caller_Count
+         is
+         begin
+            Granted := Leases;
+         end Wait_For_All;
+      end Attempts;
+
+      task type Caller is
+         entry Finish (Result : out Call_Result);
+         --  Return the outcome after the caller has released its lease.
+
+      end Caller;
+
+      task body Caller is
+         Leased  : Boolean := False;
+         Outcome : Call_Result := Unexpected;
+         --  Each caller owns its lease flag and outcome.
+
+         procedure Hold_Lease (Pid : GNAT.Expect.Process_Descriptor);
+         --  Hold the acquired manager before sending any command to it.
+
+         procedure Hold_Lease (Pid : GNAT.Expect.Process_Descriptor)
+         is
+            pragma Unreferenced (Pid);
+
+            Granted : Natural;
+         begin
+            Leased := True;
+            Attempts.Record_Attempt (Leased => True);
+            select
+               Attempts.Wait_For_All (Granted => Granted);
+            or
+               delay 5.0;
+               raise Program_Error with "timed out waiting for lease attempts";
+            end select;
+            --  An overcommitted pool could hand callers the same socket.
+            if Granted > Manager_Count then
+               raise Program_Error with "pool granted too many leases";
+            end if;
+         end Hold_Lease;
+      begin
+         begin
+            Spawn.Pool.Execute (Command   => "/bin/true",
+                                Pid_Setup => Hold_Lease'Access);
+            if Leased then
+               Outcome := Completed;
+            end if;
+         exception
+            when Error : others =>
+               if not Leased
+                 and then Ada.Exceptions.Exception_Identity (Error)
+                 = Spawn.Pool.Pool_Error'Identity
+                 and then Ada.Exceptions.Exception_Message (Error) = No_Manager
+               then
+                  Outcome := Depleted;
+               else
+                  Ada.Text_IO.Put_Line
+                    (Ada.Exceptions.Exception_Information (X => Error));
+               end if;
+         end;
+
+         if not Leased then
+            Attempts.Record_Attempt (Leased => False);
+         end if;
+         accept Finish (Result : out Call_Result) do
+            Result := Outcome;
+         end Finish;
+      end Caller;
+
+      Counts : array (Call_Result) of Natural := (others => 0);
    begin
       Spawn.Pool.Init (Manager_Path  => Manager_Path,
-                       Manager_Count => 4,
-                       Log           => Ada.Text_IO.Put_Line'Access);
+                       Manager_Count => Manager_Count);
+      declare
+         Callers  : array (1 .. Caller_Count) of Caller;
+         Deadline : constant Time := Clock + Seconds (S => 10);
+         Result   : Call_Result;
+      begin
+         for Worker of Callers loop
+            select
+               Worker.Finish (Result => Result);
+            or
+               delay until Deadline;
+               Fail (Message => "pool callers did not finish");
+            end select;
+            Counts (Result) := Counts (Result) + 1;
+         end loop;
+      exception
+         when others =>
+            for Index in Callers'Range loop
+               abort Callers (Index);
+            end loop;
+            raise;
+      end;
 
-      for T in Task_Array'Range loop
-         Task_Array (T).Call;
-      end loop;
-
-      for T in Task_Array'Range loop
-         declare
-            Temp : Boolean;
-         begin
-            Task_Array (T).Done (Success => Temp);
-
-            --  One should fail (pool depleted).
-
-            Result := Result and Temp;
-         end;
-      end loop;
-
+      Assert (Condition => Counts (Completed) = Manager_Count,
+              Message   => "completed calls:" & Counts (Completed)'Img);
+      Assert (Condition => Counts (Depleted) = Caller_Count - Manager_Count,
+              Message   => "rejected calls:" & Counts (Depleted)'Img);
+      Spawn.Pool.Execute (Command => "/bin/true");
       Spawn.Pool.Cleanup;
-      Assert (Condition => not Result,
-              Message   => "No call failed");
 
    exception
       when others =>
          Spawn.Pool.Cleanup;
-         for I in Task_Array'Range loop
-            if not Task_Array (I)'Terminated then
-               abort Task_Array (I);
-            end if;
-         end loop;
          raise;
    end Pool_Depleted;
 
