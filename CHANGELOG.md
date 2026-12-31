@@ -16,6 +16,8 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-31
+
 ### Fixed
 
 - A request that waits for its own daemon to disappear no longer hangs. The
