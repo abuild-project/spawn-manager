@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -428,6 +429,29 @@ static void close_child_descriptors(int highest_descriptor)
 }
 
 /*
+ * Release the terminal of the manager. The request runs in a background
+ * process group, where the kernel stops a program that reads a password from
+ * /dev/tty or changes the terminal, and nothing would ever continue it.
+ * If /dev/tty cannot be opened, the request cannot open it either and gets an
+ * error at once. TIOCNOTTY fails only after the terminal has gone. Neither
+ * case may fail the request. The child is not a session leader, so TIOCNOTTY
+ * affects only the child and the descendants it subsequently creates.
+ */
+static void release_terminal(void)
+{
+	int terminal;
+
+	do {
+		terminal = open("/dev/tty",
+			O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	} while (terminal < 0 && errno == EINTR);
+	if (terminal < 0)
+		return;
+	(void)ioctl(terminal, TIOCNOTTY);
+	(void)close(terminal);
+}
+
+/*
  * This is the complete post-fork child path. argv, envp, paths and the
  * descriptor bound were prepared by the parent. The child performs only
  * bounded memory operations and direct OS setup; it neither allocates nor
@@ -475,6 +499,7 @@ static void child_exec(
 	reset_signal_handlers();
 	if (setpgid(0, 0) < 0)
 		report_child_error(SPAWN_POSIX_PROCESS_GROUP);
+	release_terminal();
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) < 0)
 		report_child_error(SPAWN_POSIX_PARENT_DEATH);
 	if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)

@@ -21,6 +21,9 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 - A request that waits for its own daemon to disappear no longer hangs. The
   manager now collects adopted children while the request runs, so
   `fakeroot -s FILE` returns again.
+- A request that opens the terminal no longer stops forever when the manager
+  runs in one. Opening `/dev/tty` now fails, so a password prompt reports an
+  error instead of waiting.
 
 ## [0.3.4] - 2026-12-29
 

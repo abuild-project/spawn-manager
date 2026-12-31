@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/prctl.h>
@@ -65,6 +66,7 @@ static int fail_proc_scan_once;
 static int fail_proc_read_once;
 static int fail_close_range_once;
 static int fail_pidfd_open_once;
+static int fail_terminal_open_once;
 static int fail_waitpid_once;
 static int fail_group_reap_once;
 /* Fail this monotonic clock read of the current thread, counted from one. */
@@ -219,6 +221,28 @@ static int signal_test_group(int signal)
 	return __real_kill(-tracked_group, signal);
 }
 #endif
+
+int __real_open(const char *path, int flags, ...);
+
+/* Let the request child fail to open the terminal device. */
+int __wrap_open(const char *path, int flags, ...)
+{
+	va_list arguments;
+	mode_t mode = 0;
+
+	if ((flags & O_CREAT) != 0) {
+		va_start(arguments, flags);
+		mode = va_arg(arguments, mode_t);
+		va_end(arguments);
+	}
+	if (fail_terminal_open_once && getppid() == wrapper_owner
+	    && strcmp(path, "/dev/tty") == 0) {
+		errno = fail_terminal_open_once;
+		fail_terminal_open_once = 0;
+		return -1;
+	}
+	return __real_open(path, flags, mode);
+}
 
 /* Emulate group signaling only for the two pidfd cancellation fixtures. */
 long __wrap_syscall(long number, ...)
@@ -696,6 +720,13 @@ static int fixture_vanishing_daemon(void)
 	return 98;
 }
 
+/* A request must not reach the terminal of the manager. */
+static int fixture_terminal(void)
+{
+	return open("/dev/tty", O_RDWR | O_NOCTTY) < 0 && errno == ENXIO
+		? 0 : 99;
+}
+
 /* Publish readiness only after SIGTERM can be consumed without a race. */
 static void await_fixture_termination(void)
 {
@@ -870,6 +901,8 @@ static int fixture(int argc, char *argv[], char *envp[])
 		return fixture_orphan();
 	if (strcmp(argv[2], "vanishing-daemon") == 0)
 		return fixture_vanishing_daemon();
+	if (strcmp(argv[2], "terminal") == 0)
+		return fixture_terminal();
 	if (strcmp(argv[2], "term-exit") == 0 && argc == 4) {
 		await_fixture_termination();
 		return atoi(argv[3]);
@@ -2335,6 +2368,63 @@ static void test_adopted_child(
 	require_exited(&result, 0, "request waited for an uncollected daemon");
 }
 
+/*
+ * Run requests from a session leader that owns a terminal. An unusable
+ * terminal device, for example in a minimal /dev, must not fail a request.
+ */
+static void test_terminal_release(const char *self)
+{
+	pid_t session;
+	int master = posix_openpt(O_RDWR | O_NOCTTY);
+	int status;
+
+	require(master >= 0 && grantpt(master) == 0 && unlockpt(master) == 0,
+		"open terminal fixture");
+	session = fork();
+	require(session >= 0, "fork terminal fixture");
+	if (session == 0) {
+		char *empty_environment[] = { NULL };
+		char *arguments[] = {
+			(char *)self, "fixture", "terminal", NULL
+		};
+		const int errors[] = { ENOENT, EACCES, EBUSY };
+		struct spawn_posix_result result;
+		int terminal;
+
+		require(setsid() >= 0, "create terminal session");
+		terminal = open(ptsname(master), O_RDWR);
+		require(terminal >= 0 && ioctl(terminal, TIOCSCTTY, 0) == 0,
+			"acquire terminal");
+		wrapper_owner = getpid();
+		fail_terminal_open_once = EINTR;
+		require(spawn_posix_execute(
+			self, arguments, 0, empty_environment, "/", 0, NULL,
+			0, NULL, -1, &result) == 0, "execute terminal fixture");
+		require_exited(&result, 0, "request kept the terminal");
+
+		for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
+			char *no_arguments[] = { "/bin/true", NULL };
+
+			fail_terminal_open_once = errors[i];
+			require(spawn_posix_execute(
+				"/bin/true", no_arguments, 0, empty_environment, "/",
+				0, NULL, 0, NULL, -1, &result) == 0,
+				"execute without a terminal device");
+			require_exited(&result, 0,
+				"unusable terminal device failed the request");
+		}
+
+		terminal = open("/dev/tty", O_RDWR | O_NOCTTY);
+		require(terminal >= 0, "manager lost its terminal");
+		_exit(0);
+	}
+	require(__real_waitpid(session, &status, 0) == session
+		&& WIFEXITED(status) && WEXITSTATUS(status) == 0,
+		"terminal fixture failed");
+	require(close(master) == 0, "close terminal fixture");
+	pass("request releases the terminal of the manager");
+}
+
 static void test_timeout_group(
 	const char *self,
 	const char *pid_path)
@@ -2506,6 +2596,7 @@ int main(int argc, char *argv[], char *envp[])
 	test_adopted_child(self, 5000, 0);
 	test_adopted_child(self, 5000, 1);
 	pass("exited adopted children are collected during a request");
+	test_terminal_release(self);
 	test_timeout_group(self, pid_path);
 	require(unlink(pid_path) == 0, "reset descendant pid file");
 	test_timeout_moved_leader(self, pid_path);
