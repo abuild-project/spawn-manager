@@ -16,6 +16,12 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+### Fixed
+
+- A request that waits for its own daemon to disappear no longer hangs. The
+  manager now collects adopted children while the request runs, so
+  `fakeroot -s FILE` returns again.
+
 ## [0.3.4] - 2026-12-29
 
 ### Fixed

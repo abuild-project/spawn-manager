@@ -39,6 +39,14 @@ Every request owns a new process group. Timeouts terminate and reap the group.
 Normal leader exit also terminates and reaps remaining group members before
 the exit or signal result is returned.
 
+The manager is a child subreaper. A process whose parent has exited becomes
+its child, even in another process group or session. The manager collects
+such processes while it waits for the leader. Otherwise they would remain as
+zombies, and a request which polls `kill(pid, 0)` until its daemon is gone, as
+`fakeroot -s FILE` does, would never finish. A request without a timeout wakes
+on every exit. A request with a timeout looks for exited children at least
+every 100 ms.
+
 The leader remains unreaped while signals use the numeric process-group
 identity. The manager retires that identity when reaping the leader. On Linux
 with process-group pidfd signaling, cancellation can reap the leader before
