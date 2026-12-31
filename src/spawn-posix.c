@@ -36,6 +36,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -50,6 +51,7 @@
 #define CONTAINMENT_FAILURE_EXIT 125
 #define DESCRIPTOR_CEILING_UNINITIALIZED -2
 #define POLL_SLICE_MS 10
+#define ADOPTED_REAP_INTERVAL_MS 100
 #define TERMINATION_GRACE_MS 100
 #define REAP_WARNING_MS 1000
 #define REAP_LIMIT_MS 600000
@@ -427,6 +429,29 @@ static void close_child_descriptors(int highest_descriptor)
 }
 
 /*
+ * Release the terminal of the manager. The request runs in a background
+ * process group, where the kernel stops a program that reads a password from
+ * /dev/tty or changes the terminal, and nothing would ever continue it.
+ * If /dev/tty cannot be opened, the request cannot open it either and gets an
+ * error at once. TIOCNOTTY fails only after the terminal has gone. Neither
+ * case may fail the request. The child is not a session leader, so TIOCNOTTY
+ * affects only the child and the descendants it subsequently creates.
+ */
+static void release_terminal(void)
+{
+	int terminal;
+
+	do {
+		terminal = open("/dev/tty",
+			O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+	} while (terminal < 0 && errno == EINTR);
+	if (terminal < 0)
+		return;
+	(void)ioctl(terminal, TIOCNOTTY);
+	(void)close(terminal);
+}
+
+/*
  * This is the complete post-fork child path. argv, envp, paths and the
  * descriptor bound were prepared by the parent. The child performs only
  * bounded memory operations and direct OS setup; it neither allocates nor
@@ -474,6 +499,7 @@ static void child_exec(
 	reset_signal_handlers();
 	if (setpgid(0, 0) < 0)
 		report_child_error(SPAWN_POSIX_PROCESS_GROUP);
+	release_terminal();
 	if (prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) < 0)
 		report_child_error(SPAWN_POSIX_PARENT_DEATH);
 	if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
@@ -608,8 +634,35 @@ static int wait_for_exec(
 }
 
 /*
+ * Collect one exited child other than the request leader. A process whose
+ * parent has exited becomes a child of this subreaper, even in another group
+ * or session. Until it is collected it still exists for kill(pid, 0), so a
+ * request that waits for its daemon to disappear would never finish.
+ * Return 1 after collecting one, 0 if there is none and -1 on a wait error.
+ */
+static int reap_adopted_child(pid_t leader)
+{
+	siginfo_t observed = { 0 };
+	int status;
+	int waited;
+
+	do {
+		waited = waitid(P_ALL, 0, &observed, WEXITED | WNOWAIT | WNOHANG);
+	} while (waited < 0 && errno == EINTR);
+	if (waited < 0)
+		return -1;
+	if (observed.si_pid == 0 || observed.si_pid == leader)
+		return 0;
+	do {
+		waited = waitpid(observed.si_pid, &status, WNOHANG);
+	} while (waited < 0 && errno == EINTR);
+	return waited < 0 ? -1 : 1;
+}
+
+/*
  * Observe request-leader exit without reaping it. Retaining the zombie pins
- * the process group for signals that still use its numeric identity.
+ * the process group for signals that still use its numeric identity. Collect
+ * adopted children meanwhile.
  * Return 1 after observation, 0 at the deadline and -1 on a wait error.
  */
 static int observe_leader(
@@ -620,13 +673,12 @@ static int observe_leader(
 {
 	for (;;) {
 		siginfo_t observed = { 0 };
-		int options = WEXITED | WNOWAIT;
+		int reaped;
 		int waited;
 
-		if (deadline >= 0)
-			options |= WNOHANG;
 		do {
-			waited = waitid(P_PID, (id_t)pid, &observed, options);
+			waited = waitid(P_PID, (id_t)pid, &observed,
+				WEXITED | WNOWAIT | WNOHANG);
 		} while (waited < 0 && errno == EINTR);
 		if (waited < 0)
 			return -1;
@@ -634,19 +686,27 @@ static int observe_leader(
 			*information = observed;
 			return 1;
 		}
-		if (deadline < 0) {
-			errno = ECHILD;
-			return -1;
-		}
-		if (remaining_milliseconds(deadline) == 0)
+		if (deadline >= 0 && remaining_milliseconds(deadline) == 0)
 			return 0;
-		if (pidfd >= 0) {
-			struct pollfd item = { pidfd, POLLIN, 0 };
-			int rc = poll(&item, 1, remaining_milliseconds(deadline));
-			if (rc < 0 && errno != EINTR)
+		reaped = reap_adopted_child(pid);
+		if (reaped < 0)
+			return -1;
+		if (reaped > 0)
+			continue;
+		if (deadline < 0) {
+			/* Any exit wakes this wait, the next pass sorts it out. */
+			if (waitid(P_ALL, 0, &observed, WEXITED | WNOWAIT) < 0
+			    && errno != EINTR)
 				return -1;
-			if (rc == 0)
-				return 0;
+		} else if (pidfd >= 0) {
+			/* The pidfd reports only the leader, so look for others. */
+			struct pollfd item = { pidfd, POLLIN, 0 };
+			int pause = remaining_milliseconds(deadline);
+
+			if (pause > ADOPTED_REAP_INTERVAL_MS)
+				pause = ADOPTED_REAP_INTERVAL_MS;
+			if (poll(&item, 1, pause) < 0 && errno != EINTR)
+				return -1;
 		} else {
 			struct timespec pause = {
 				0, POLL_SLICE_MS * 1000 * 1000
