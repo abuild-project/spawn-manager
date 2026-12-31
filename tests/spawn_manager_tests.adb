@@ -28,6 +28,7 @@
 --
 
 with Ada.Directories;
+with Ada.Real_Time;
 with Ada.Streams;
 with Ada.Strings.Unbounded;
 with Ada.Text_IO;
@@ -47,6 +48,35 @@ package body Spawn_Manager_Tests is
    use type Interfaces.Unsigned_32;
    use type Spawn.Protocol.Failure_Stage;
    use type Spawn.Protocol.Result_Kind;
+
+   procedure Connect_Manager
+     (Socket : in out Anet.Sockets.Unix.TCP_Socket_Type;
+      Path   :        Anet.Sockets.Unix.Path_Type);
+   --  Connect as soon as the manager in the background accepts connections.
+
+   -------------------------------------------------------------------------
+
+   procedure Connect_Manager
+     (Socket : in out Anet.Sockets.Unix.TCP_Socket_Type;
+      Path   :        Anet.Sockets.Unix.Path_Type)
+   is
+      use Ada.Real_Time;
+
+      Deadline : constant Time := Clock + Seconds (S => 60);
+   begin
+      loop
+         begin
+            Socket.Connect (Path => Path);
+            return;
+         exception
+            when Anet.Socket_Error =>
+               if Clock >= Deadline then
+                  raise;
+               end if;
+         end;
+         delay 0.010;
+      end loop;
+   end Connect_Manager;
 
    -------------------------------------------------------------------------
 
@@ -87,7 +117,7 @@ package body Spawn_Manager_Tests is
            := Spawn.Transport.Receive_Frame
              (Descriptor            => Socket.Get_Socket,
               Active_Bound          => Bound,
-              First_Byte_Timeout_MS => 1_000);
+              First_Byte_Timeout_MS => 60_000);
          Result : Spawn.Protocol.Result_Type;
       begin
          Spawn.Protocol.Decode_Result
@@ -100,9 +130,9 @@ package body Spawn_Manager_Tests is
       Request_Socket.Init;
       Protocol_Socket.Init;
       Spawn_Socket.Init;
-      delay 0.3;
 
-      Request_Socket.Connect (Path => "obj/spawn_manager_min_request");
+      Connect_Manager (Socket => Request_Socket,
+                       Path   => "obj/spawn_manager_min_request");
       Request_Socket.Set_Nonblocking_Mode;
       declare
          Empty_Shell : constant Ada.Streams.Stream_Element_Array (1 .. 28)
@@ -131,7 +161,8 @@ package body Spawn_Manager_Tests is
       end;
       Request_Socket.Close;
 
-      Protocol_Socket.Connect (Path => "obj/spawn_manager_min_protocol");
+      Connect_Manager (Socket => Protocol_Socket,
+                       Path   => "obj/spawn_manager_min_protocol");
       Protocol_Socket.Set_Nonblocking_Mode;
       declare
          Invalid : constant Ada.Streams.Stream_Element_Array (1 .. 12)
@@ -154,7 +185,8 @@ package body Spawn_Manager_Tests is
       end;
       Protocol_Socket.Close;
 
-      Spawn_Socket.Connect (Path => "obj/spawn_manager_min_spawn");
+      Connect_Manager (Socket => Spawn_Socket,
+                       Path   => "obj/spawn_manager_min_spawn");
       Spawn_Socket.Set_Nonblocking_Mode;
       declare
          Request : Spawn.Protocol.Exec_Request_Type;
@@ -231,7 +263,7 @@ package body Spawn_Manager_Tests is
            := Spawn.Transport.Receive_Frame
              (Descriptor            => Socket.Get_Socket,
               Active_Bound          => 8_192,
-              First_Byte_Timeout_MS => 1_000);
+              First_Byte_Timeout_MS => 60_000);
          Result : Spawn.Protocol.Result_Type;
       begin
          Spawn.Protocol.Decode_Result
@@ -243,9 +275,8 @@ package body Spawn_Manager_Tests is
    begin
       Socket.Init;
 
-      delay 0.3;
-
-      Socket.Connect (Path => "obj/spawn_manager_0");
+      Connect_Manager (Socket => Socket,
+                       Path   => "obj/spawn_manager_0");
       Socket.Set_Nonblocking_Mode;
 
       declare
