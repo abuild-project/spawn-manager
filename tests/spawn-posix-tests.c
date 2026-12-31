@@ -1707,7 +1707,7 @@ static void test_termination_failure_fail_stop(
 	descendant = (pid_t)strtol(pid_content, NULL, 10);
 	free(pid_content);
 	require(descendant > 0, "read fail-stop descendant pid");
-	for (int attempt = 0; attempt < 100; ++attempt) {
+	for (int attempt = 0; attempt < TEST_POLL_LIMIT; ++attempt) {
 		waited = __real_waitpid(descendant, &descendant_status, WNOHANG);
 		if (waited != 0)
 			break;
@@ -2096,7 +2096,6 @@ static void run_threaded_group_publication(
 	atomic_store(&pause_parent_after_fork, 1);
 	atomic_store(&parent_fork_paused, 0);
 	atomic_store(&release_parent_fork, 0);
-	atomic_store(&termination_call_started, 0);
 	require(pthread_create(
 		&execution_thread, NULL, run_threaded_execution, &execution) == 0,
 		"create threaded execution");
@@ -2107,15 +2106,18 @@ static void run_threaded_group_publication(
 	require(atomic_load(&parent_fork_paused),
 		"threaded execution did not reach the fork barrier");
 	wait_for_fixture_output(pid_path);
+	atomic_store(&simulated_reads, 0);
 	require(pthread_create(
 		&termination_thread, NULL, run_threaded_termination, NULL) == 0,
 		"create threaded termination");
+	/* The terminator reads the clock directly before it takes the lock. */
 	for (int attempt = 0;
-	     attempt < TEST_POLL_LIMIT && !atomic_load(&termination_call_started);
+	     attempt < TEST_POLL_LIMIT && atomic_load(&simulated_reads) == 0;
 	     ++attempt)
 		(void)nanosleep(&pause, NULL);
-	require(atomic_load(&termination_call_started),
+	require(atomic_load(&simulated_reads) > 0,
 		"threaded termination did not start");
+	/* Give it time to block on the lock, which the test cannot observe. */
 	for (int attempt = 0; attempt < 5; ++attempt)
 		(void)nanosleep(&pause, NULL);
 	atomic_store(&release_parent_fork, 1);
