@@ -596,18 +596,30 @@ package body Spawn.Pool.Tests is
         "test -p pause || /usr/bin/mkfifo pause || exit; "
         & "exec 3<>pause || exit; "
         & "trap ""read -r -t 0.01 ignored <&3; : > cleaned; exit 0"" TERM; "
-        & ": > marker; read -r -t 30 ignored <&3";
+        & ": > marker; read -r -t 60 ignored <&3";
       --  Keep the FIFO open in both directions so the builtin read can wait
       --  briefly during cleanup. The trap needs grace and starts no processes.
+      Grace     : constant Time_Span := Milliseconds (MS => 100);
+      Limit     : constant Time_Span := Seconds (S => 60);
+      --  The manager's grace period and the limit for a hanging test.
+
       Created   : Boolean := False;
 
       procedure Check_Cancellation (Structured : Boolean);
+      --  Cancel requests until a cleanup handler finishes. On a busy host, a
+      --  handler can miss the grace period, but the manager must grant it.
+
+      procedure Cancel_Request
+        (Structured :     Boolean;
+         Finished   : out Boolean);
       --  Cancel only after the request has installed its cleanup handler.
 
       procedure Remove_Fixture;
       --  Unlink the FIFO before deleting the private test directory.
 
-      procedure Check_Cancellation (Structured : Boolean)
+      procedure Cancel_Request
+        (Structured :     Boolean;
+         Finished   : out Boolean)
       is
          task Worker is
             entry Start;
@@ -628,14 +640,14 @@ package body Spawn.Pool.Tests is
                   Request.Arguments.Append (Script);
                   Request.Directory := To_Unbounded_String
                     (Full_Name (Directory));
-                  Request.Timeout := 5_000;
+                  Request.Timeout := 60_000;
                   Spawn.Pool.Execute_Checked (Request => Request);
                else
                   --  Keep the manager's shell as the leader of the worker.
                   Spawn.Pool.Execute
                     (Command   => "/bin/bash -c '" & Script & "'; :",
                      Directory => Full_Name (Directory),
-                     Timeout   => 5_000);
+                     Timeout   => 60_000);
                end if;
             exception
                when Spawn.Pool.Command_Failed | Spawn.Pool.Pool_Error =>
@@ -647,33 +659,52 @@ package body Spawn.Pool.Tests is
          end Worker;
 
          Deadline     : Time;
+         Cancelled_At : Time;
          Raised       : Boolean;
          Request_Kind : constant String :=
            (if Structured then "structured request" else "shell request");
       begin
          Spawn.Pool.Init (Manager_Path => Manager_Path);
          Worker.Start;
-         Deadline := Clock + Seconds (S => 3);
+         Deadline := Clock + Limit;
          while not Exists (Name => Marker) and then Clock < Deadline loop
             delay 0.010;
          end loop;
          Assert (Condition => Exists (Name => Marker),
                  Message   => "cancellation fixture did not start");
+         Cancelled_At := Clock;
          Spawn.Pool.Cleanup;
          Worker.Outcome (Raised => Raised);
          Assert (Condition => Raised,
                  Message   => "cancelled " & Request_Kind
                    & " returned success");
-         Assert (Condition => Exists (Name => Cleaned),
+         Finished := Exists (Name => Cleaned);
+         Assert (Condition => Finished or else Clock - Cancelled_At >= Grace,
                  Message   => "pool cleanup interrupted SIGTERM handler for "
                    & Request_Kind);
          Delete_File (Name => Marker);
-         Delete_File (Name => Cleaned);
+         if Finished then
+            Delete_File (Name => Cleaned);
+         end if;
       exception
          when others =>
             abort Worker;
             Spawn.Pool.Cleanup;
             raise;
+      end Cancel_Request;
+
+      procedure Check_Cancellation (Structured : Boolean)
+      is
+         Deadline : constant Time := Clock + Limit;
+         Finished : Boolean;
+      begin
+         loop
+            Cancel_Request (Structured => Structured,
+                            Finished   => Finished);
+            exit when Finished;
+            Assert (Condition => Clock < Deadline,
+                    Message   => "SIGTERM handler never finished");
+         end loop;
       end Check_Cancellation;
 
       procedure Remove_Fixture

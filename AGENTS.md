@@ -60,6 +60,12 @@ caller and the dedicated process manager.
 - For a regression, prove that the new test fails with the defect and passes
   with the fix. Run unit tests sequentially unless the test itself exercises
   concurrency.
+- A test result must not depend on the speed or load of the host. Wait for the
+  event itself, for example with a barrier or a pipe, instead of sleeping. Test
+  a deadline with a simulated clock. A real time limit may only stop a hanging
+  test, so make it generous, at least 60 seconds.
+- Run new or changed tests that use processes, signals or deadlines repeatedly
+  with ten busy loops per CPU. State the result in the pull request.
 
 ## Source style
 

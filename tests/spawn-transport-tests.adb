@@ -175,7 +175,10 @@ package body Spawn.Transport.Tests is
          Raw_Send
            (Descriptor => Descriptors (0),
             Data       => Test_Frame (1 .. 1));
-         delay 0.100;
+
+         --  Complete the frame only to release a receiver without timeout.
+
+         delay 60.0;
          Raw_Send
            (Descriptor => Descriptors (0),
             Data       => Test_Frame (2 .. Test_Frame'Last));
@@ -191,7 +194,7 @@ package body Spawn.Transport.Tests is
               := Receive_Frame
                 (Descriptor            => Descriptors (1),
                  Active_Bound          => Spawn.Protocol.Maximum_Frame_Size,
-                 First_Byte_Timeout_MS => 100,
+                 First_Byte_Timeout_MS => 60_000,
                  Completion_Timeout_MS => 20);
             pragma Unreferenced (Ignored);
          begin

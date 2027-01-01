@@ -41,6 +41,14 @@
 
 #define SPECIAL_ARGUMENT "space\tquote'\"\\glob*?[$(not-shell)]"
 #define CONTAINMENT_EXIT_STATUS 125
+/* Real time only ends a hanging test and never decides a result. */
+#define TEST_HANG_LIMIT_S 60
+#define TEST_POLL_MS 10
+#define TEST_POLL_LIMIT (TEST_HANG_LIMIT_S * 1000 / TEST_POLL_MS)
+#define TEST_LIMIT_MS (TEST_HANG_LIMIT_S * 1000)
+/* Simulated steps: most of the grace, and past it but before shutdown. */
+#define SIMULATED_TERM_MS 90
+#define SIMULATED_CLEANUP_MS 400
 
 enum group_reap_observation {
 	GROUP_REAP_REAL,
@@ -81,7 +89,7 @@ static int group_signal_after_reap;
 static int interrupt_waitpid_once;
 static int track_group_lifetime;
 static const char *group_setup_wait_path;
-static pid_t tracked_group = -1;
+static _Atomic pid_t tracked_group = -1;
 static int tracked_leader_reaped;
 /* Set before starting the executor; signal observations share its lock. */
 static enum group_pidfd_test group_pidfd_test;
@@ -102,6 +110,21 @@ static atomic_int termination_call_finished;
 static atomic_int pause_group_reap_once;
 static atomic_int group_reap_paused;
 static atomic_int release_group_reap;
+/*
+ * Simulated clock of the supervising process. It stands still, so a busy host
+ * cannot expire a deadline, and moves only at an event that a test observes.
+ */
+static int simulated_clock;
+static struct timespec simulated_base;
+static atomic_int simulated_ms;
+static atomic_int simulated_reads;
+/* Time after the next read, for a deadline that this read starts. */
+static atomic_int simulated_next_ms;
+static atomic_int simulated_term_sent;
+static atomic_int simulated_cleanup_seen;
+/* A request times out after its first output, a grace after its cleanup. */
+static const char *awaited_output;
+static const char *cleanup_marker;
 static char setuid_fixture_directory[PATH_MAX];
 static char setuid_fixture_path[PATH_MAX];
 
@@ -114,9 +137,70 @@ long __real_syscall(long number, ...);
 pid_t __real_waitpid(pid_t pid, int *status, int options);
 int __real_clock_gettime(clockid_t clock, struct timespec *time);
 
+/* Report whether the request leader has exited or is already collected. */
+static int leader_exited(void)
+{
+	siginfo_t child = { 0 };
+
+	if (tracked_group <= 0)
+		return 0;
+	return waitid(P_PID, (id_t)tracked_group, &child,
+		WEXITED | WNOWAIT | WNOHANG) < 0 || child.si_pid != 0;
+}
+
+/* Report whether the fixture has written its output. */
+static int output_written(void)
+{
+	struct stat status;
+
+	return awaited_output != NULL && stat(awaited_output, &status) == 0
+		&& status.st_size > 0;
+}
+
+/* Report whether the leader and an optional marker file are gone. */
+static int cleanup_finished(void)
+{
+	return leader_exited()
+		&& (cleanup_marker == NULL || access(cleanup_marker, F_OK) < 0);
+}
+
+/* Read the simulated clock after applying an event, then its next step. */
+static void read_simulated_clock(struct timespec *time)
+{
+	int elapsed_ms;
+	int next_ms = atomic_exchange(&simulated_next_ms, 0);
+
+	if (!atomic_load(&simulated_term_sent)) {
+		/*
+		 * The output can precede the read that starts the request's
+		 * deadline, so every later read expires it.
+		 */
+		if (output_written())
+			atomic_fetch_add(&simulated_ms, TEST_LIMIT_MS);
+	} else if (cleanup_finished()
+		   && !atomic_exchange(&simulated_cleanup_seen, 1)) {
+		atomic_fetch_add(&simulated_ms, SIMULATED_CLEANUP_MS);
+	}
+	elapsed_ms = atomic_load(&simulated_ms);
+	if (next_ms > 0)
+		atomic_store(&simulated_ms, next_ms);
+	*time = simulated_base;
+	time->tv_sec += elapsed_ms / 1000;
+	time->tv_nsec += (elapsed_ms % 1000) * 1000000L;
+	if (time->tv_nsec >= 1000000000L) {
+		++time->tv_sec;
+		time->tv_nsec -= 1000000000L;
+	}
+	atomic_fetch_add(&simulated_reads, 1);
+}
+
 /* Fail the selected parent-side signal to a request process group once. */
 int __wrap_kill(pid_t pid, int signal)
 {
+	/* Use up most of the grace, so that a shorter one kills too early. */
+	if (simulated_clock && getpid() == wrapper_owner && pid < 0
+	    && signal == SIGTERM && !atomic_exchange(&simulated_term_sent, 1))
+		atomic_fetch_add(&simulated_ms, SIMULATED_TERM_MS);
 	if (getpid() == wrapper_owner
 	    && group_pidfd_test != GROUP_PIDFD_DISABLED
 	    && pid == tracked_group && tracked_leader_reaped
@@ -190,9 +274,11 @@ int __wrap_setpgid(pid_t pid, pid_t group)
 	if (getpid() == wrapper_owner && pid > 0
 	    && fail_parent_setpgid_once) {
 		if (group_setup_wait_path != NULL) {
-			for (int attempt = 0; attempt < 100; ++attempt) {
+			for (int attempt = 0; attempt < TEST_POLL_LIMIT; ++attempt) {
 				struct stat status;
-				struct timespec pause = { 0, 10 * 1000 * 1000 };
+				struct timespec pause = {
+					0, TEST_POLL_MS * 1000 * 1000
+				};
 
 				if (stat(group_setup_wait_path, &status) == 0
 				    && status.st_size > 0)
@@ -322,6 +408,11 @@ int __wrap_clock_gettime(clockid_t clock, struct timespec *time)
 	    && --fail_clock_read == 0) {
 		errno = EIO;
 		return -1;
+	}
+	if (clock == CLOCK_MONOTONIC && simulated_clock
+	    && getpid() == wrapper_owner) {
+		read_simulated_clock(time);
+		return 0;
 	}
 	result = __real_clock_gettime(clock, time);
 	if (result == 0 && clock == CLOCK_MONOTONIC
@@ -518,6 +609,36 @@ static void require(int condition, const char *message)
 		fail(message);
 }
 
+/* Stop the clock for this process and track its next request. */
+static void start_simulated_clock(const char *output, const char *marker)
+{
+	require(__real_clock_gettime(CLOCK_MONOTONIC, &simulated_base) == 0,
+		"initialize simulated clock");
+	atomic_store(&simulated_ms, 0);
+	atomic_store(&simulated_reads, 0);
+	atomic_store(&simulated_next_ms, 0);
+	atomic_store(&simulated_term_sent, 0);
+	atomic_store(&simulated_cleanup_seen, 0);
+	awaited_output = output;
+	cleanup_marker = marker;
+	wrapper_owner = getpid();
+	track_group_lifetime = 1;
+	tracked_group = -1;
+	tracked_leader_reaped = 0;
+	simulated_clock = 1;
+	/* A deadline that never expires must not hang the test. */
+	alarm(TEST_HANG_LIMIT_S);
+}
+
+/* Return to the real clock after a request in the test process itself. */
+static void stop_simulated_clock(void)
+{
+	(void)alarm(0);
+	simulated_clock = 0;
+	track_group_lifetime = 0;
+	wrapper_owner = -1;
+}
+
 static char *read_file(const char *path)
 {
 	struct stat status;
@@ -690,7 +811,7 @@ static int fixture_orphan(void)
  */
 static int fixture_vanishing_daemon(void)
 {
-	struct timespec pause = { 0, 10 * 1000 * 1000 };
+	struct timespec pause = { 0, TEST_POLL_MS * 1000 * 1000 };
 	int identity[2];
 	pid_t intermediate;
 	pid_t daemon;
@@ -712,7 +833,7 @@ static int fixture_vanishing_daemon(void)
 	if (read(identity[0], &daemon, sizeof(daemon)) != (ssize_t)sizeof(daemon)
 	    || daemon <= 0 || waitpid(intermediate, NULL, 0) != intermediate)
 		return 97;
-	for (int attempt = 0; attempt < 200; ++attempt) {
+	for (int attempt = 0; attempt < TEST_POLL_LIMIT; ++attempt) {
 		if (kill(daemon, 0) < 0 && errno == ESRCH)
 			return 0;
 		(void)nanosleep(&pause, NULL);
@@ -953,7 +1074,7 @@ static int fixture_inherited_sigchld(
 		return 92;
 	if (spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/", 0, NULL,
-		0, NULL, 1000, &result) != 0
+		0, NULL, TEST_LIMIT_MS, &result) != 0
 	    || result.kind != SPAWN_POSIX_EXITED
 	    || result.exit_status != 37)
 		return 93;
@@ -969,11 +1090,11 @@ static void test_exit_and_signal(const char *self)
 
 	require(spawn_posix_execute(
 		self, exit_arguments, 0, empty_environment, "/", 0, NULL, 0,
-		NULL, 1000, &result) == 0, "execute exit fixture");
+		NULL, TEST_LIMIT_MS, &result) == 0, "execute exit fixture");
 	require_exited(&result, 37, "exact exit status");
 	require(spawn_posix_execute(
 		self, signal_arguments, 0, empty_environment, "/", 0, NULL, 0,
-		NULL, 1000, &result) == 0, "execute signal fixture");
+		NULL, TEST_LIMIT_MS, &result) == 0, "execute signal fixture");
 	require(result.kind == SPAWN_POSIX_SIGNALED
 		&& result.signal_number == SIGTERM, "exact signal");
 	require(spawn_posix_execute(
@@ -1021,7 +1142,7 @@ static void test_child_containment_state(const char *self)
 		< (int)sizeof(uid_text), "format containment uid");
 	require(spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/", 0, NULL, 0, NULL,
-		1000, &result) == 0, "execute child containment fixture");
+		TEST_LIMIT_MS, &result) == 0, "execute child containment fixture");
 	require_exited(&result, 0, "child containment state");
 	if (geteuid() == 0) {
 		char directory_template[] = "/tmp/spawn-posix-setuid-XXXXXX";
@@ -1087,7 +1208,7 @@ static void test_error_pipe_duplication(const char *self)
 
 	require(spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/", 0, NULL, 0, NULL,
-		1000, &result) == 0, "prepare descriptor ceiling");
+		TEST_LIMIT_MS, &result) == 0, "prepare descriptor ceiling");
 	require_exited(&result, 37, "descriptor-ceiling preparation result");
 
 	/*
@@ -1114,7 +1235,7 @@ static void test_error_pipe_duplication(const char *self)
 
 	call_result = spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/", 0, NULL, 0, NULL,
-		1000, &result);
+		TEST_LIMIT_MS, &result);
 
 	restore_limit_result = setrlimit(RLIMIT_NOFILE, &original_limit);
 	restore_stdin_result = dup2(saved_stdin, STDIN_FILENO);
@@ -1140,7 +1261,7 @@ static void test_exec_failure(const char *self)
 
 	require(spawn_posix_execute(
 		"/definitely/missing/spawn-target", arguments, 0,
-		empty_environment, "/", 0, NULL, 0, NULL, 1000, &result) == 0,
+		empty_environment, "/", 0, NULL, 0, NULL, TEST_LIMIT_MS, &result) == 0,
 		"execute missing target");
 	require(result.kind == SPAWN_POSIX_SPAWN_FAILED
 		&& result.failure_stage == SPAWN_POSIX_EXEC
@@ -1171,7 +1292,7 @@ static void test_request_data(
 	require(spawn_posix_execute(
 		self, arguments, 0, environment, directory,
 		SPAWN_POSIX_TRUNCATE_FILE, stdout_path,
-		SPAWN_POSIX_TRUNCATE_FILE, stderr_path, 1000, &result) == 0,
+		SPAWN_POSIX_TRUNCATE_FILE, stderr_path, TEST_LIMIT_MS, &result) == 0,
 		"execute request-data fixture");
 	require_exited(&result, 0, "request-data result");
 	require(stat(stdout_path, &stdout_status) == 0
@@ -1194,7 +1315,7 @@ static void test_request_data(
 	require(spawn_posix_execute(
 		self, arguments, 0, environment, directory,
 		SPAWN_POSIX_TRUNCATE_FILE, stdout_path,
-		SPAWN_POSIX_TRUNCATE_FILE, stderr_path, 1000, &result) == 0,
+		SPAWN_POSIX_TRUNCATE_FILE, stderr_path, TEST_LIMIT_MS, &result) == 0,
 		"truncate existing stream fixtures");
 	require_exited(&result, 0, "existing-stream result");
 	require(stat(stdout_path, &stdout_status) == 0
@@ -1231,7 +1352,7 @@ static void test_merged_output(const char *self, const char *output_path)
 	require(close(descriptor) == 0, "close stale shared log");
 	require(spawn_posix_execute(self, arguments, 0, empty_environment, "/",
 		SPAWN_POSIX_TRUNCATE_FILE, output_path,
-		SPAWN_POSIX_MERGE_STDOUT, NULL, 1000, &result) == 0,
+		SPAWN_POSIX_MERGE_STDOUT, NULL, TEST_LIMIT_MS, &result) == 0,
 		"execute shared-output fixture");
 	require_exited(&result, 7, "preserve nonzero shared-output result");
 	content = read_file(output_path);
@@ -1242,12 +1363,12 @@ static void test_merged_output(const char *self, const char *output_path)
 		&& (status.st_mode & 0777) == 0600, "shared log mode changed");
 	require(spawn_posix_execute(self, null_arguments, 0,
 		empty_environment, "/", SPAWN_POSIX_NULL_STREAM, NULL,
-		SPAWN_POSIX_MERGE_STDOUT, NULL, 1000, &result) == 0,
+		SPAWN_POSIX_MERGE_STDOUT, NULL, TEST_LIMIT_MS, &result) == 0,
 		"merge stderr with null stdout");
 	require_exited(&result, 0, "null shared-output result");
 	require(spawn_posix_execute(self, arguments, 0, empty_environment, "/",
 		SPAWN_POSIX_MERGE_STDOUT, NULL,
-		SPAWN_POSIX_NULL_STREAM, NULL, 1000, &result) == 0,
+		SPAWN_POSIX_NULL_STREAM, NULL, TEST_LIMIT_MS, &result) == 0,
 		"reject stdout self-reference");
 	require(result.kind == SPAWN_POSIX_SPAWN_FAILED
 		&& result.failure_stage == SPAWN_POSIX_OPEN_STDOUT
@@ -1269,14 +1390,14 @@ static void test_stdin_and_descriptors(
 
 	require(spawn_posix_execute(
 		self, stdin_arguments, 0, empty_environment, "/", 0, NULL, 0,
-		NULL, 1000, &result) == 0, "execute stdin fixture");
+		NULL, TEST_LIMIT_MS, &result) == 0, "execute stdin fixture");
 	require_exited(&result, 0, "stdin is /dev/null");
 	require(snprintf(fd_text, sizeof(fd_text), "%d", inherited_fd)
 		< (int)sizeof(fd_text), "format descriptor");
 	fd_arguments[3] = fd_text;
 	require(spawn_posix_execute(
 		self, fd_arguments, 0, empty_environment, "/", 0, NULL, 0,
-		NULL, 1000, &result) == 0, "execute descriptor fixture");
+		NULL, TEST_LIMIT_MS, &result) == 0, "execute descriptor fixture");
 	require_exited(&result, 0, "undeclared descriptor closed");
 	pass("/dev/null stdin and descriptor closure");
 }
@@ -1292,7 +1413,7 @@ static void test_stream_nofollow(
 	require(symlink("/dev/null", symlink_path) == 0, "create stream symlink");
 	require(spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/",
-		SPAWN_POSIX_TRUNCATE_FILE, symlink_path, 0, NULL, 1000,
+		SPAWN_POSIX_TRUNCATE_FILE, symlink_path, 0, NULL, TEST_LIMIT_MS,
 		&result) == 0, "execute nofollow fixture");
 	require(result.kind == SPAWN_POSIX_SPAWN_FAILED
 		&& result.failure_stage == SPAWN_POSIX_OPEN_STDOUT
@@ -1389,7 +1510,7 @@ static void test_pidfd_fallback(void)
 	fail_pidfd_open_once = 1;
 	require(spawn_posix_execute(
 		"/bin/true", arguments, 0, empty_environment, "/", 0, NULL,
-		0, NULL, 1000, &result) == 0, "execute without pidfd");
+		0, NULL, TEST_LIMIT_MS, &result) == 0, "execute without pidfd");
 	wrapper_owner = -1;
 	require(!fail_pidfd_open_once, "pidfd failure fixture was not used");
 	require_exited(&result, 0, "polling fallback without pidfd");
@@ -1561,7 +1682,7 @@ static void test_termination_failure_fail_stop(
 		fail_group_signal_once = failing_signal;
 		(void)spawn_posix_execute(
 			self, arguments, 0, empty_environment, "/",
-			SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 1000,
+			SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, -1,
 			&result);
 		_exit(96);
 	}
@@ -1586,7 +1707,7 @@ static void test_termination_failure_fail_stop(
 	descendant = (pid_t)strtol(pid_content, NULL, 10);
 	free(pid_content);
 	require(descendant > 0, "read fail-stop descendant pid");
-	for (int attempt = 0; attempt < 100; ++attempt) {
+	for (int attempt = 0; attempt < TEST_POLL_LIMIT; ++attempt) {
 		waited = __real_waitpid(descendant, &descendant_status, WNOHANG);
 		if (waited != 0)
 			break;
@@ -1672,7 +1793,7 @@ static void test_leader_reap_timeout(int stall)
 		struct spawn_posix_result result;
 
 		wrapper_owner = getpid();
-		alarm(5);
+		alarm(TEST_HANG_LIMIT_S);
 		leader_reap_delay_ms = stall ? 600000 : 1500;
 		require(spawn_posix_execute(
 			"/bin/sleep", arguments, 0, empty_environment, "/",
@@ -1734,17 +1855,15 @@ static void test_group_reap_failure_fail_stop(
 		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
 			"redirect fail-stop diagnostic");
 		(void)close(diagnostic_pipe[1]);
-		wrapper_owner = getpid();
-		track_group_lifetime = 1;
-		tracked_group = -1;
-		tracked_leader_reaped = 0;
+		/* Time out as soon as the fixture has written its output. */
+		start_simulated_clock(pid_path, NULL);
 		group_signal_after_reap = 0;
 		fail_group_reap_once = 1;
 		lifecycle_marker_fd = marker_pipe[1];
 		(void)spawn_posix_execute(
 			self, arguments, 0, empty_environment, "/",
-			SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 50,
-			&result);
+			SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL,
+			TEST_LIMIT_MS, &result);
 		_exit(group_signal_after_reap ? 97 : 96);
 	}
 	require(close(marker_pipe[1]) == 0, "close group-reap marker writer");
@@ -1800,7 +1919,7 @@ static void test_group_reap_at_deadline(
 		char *arguments[] = { (char *)self, "fixture", "orphan", NULL };
 		struct spawn_posix_result result;
 
-		alarm(5);
+		alarm(TEST_HANG_LIMIT_S);
 		(void)close(diagnostic_pipe[0]);
 		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
 			"redirect normal-reap diagnostic");
@@ -1924,7 +2043,7 @@ static void wait_for_fixture_output(const char *path)
 	struct stat status;
 	int ready = 0;
 
-	for (int attempt = 0; attempt < 500; ++attempt) {
+	for (int attempt = 0; attempt < TEST_POLL_LIMIT; ++attempt) {
 		if (stat(path, &status) == 0 && status.st_size > 0) {
 			ready = 1;
 			break;
@@ -1942,7 +2061,7 @@ static int recover_adopted_children(void)
 	int child_status;
 	int recovered_child = 0;
 
-	for (int attempt = 0; attempt < 500; ++attempt) {
+	for (int attempt = 0; attempt < TEST_POLL_LIMIT; ++attempt) {
 		adopted = __real_waitpid(-1, &child_status, WNOHANG);
 		if (adopted < 0 && errno == ECHILD)
 			break;
@@ -1963,7 +2082,8 @@ static void run_threaded_group_publication(
 	const char *pid_path)
 {
 	struct threaded_execution execution = {
-		.self = self, .output_path = pid_path, .timeout_ms = 1000
+		.self = self, .output_path = pid_path,
+		.timeout_ms = TEST_LIMIT_MS
 	};
 	pthread_t execution_thread;
 	pthread_t termination_thread;
@@ -1972,30 +2092,32 @@ static void run_threaded_group_publication(
 	/* fork inherits the core cache, but not the kernel subreaper setting. */
 	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
 		"enable publication supervisor subreaper");
-	wrapper_owner = getpid();
+	start_simulated_clock(NULL, NULL);
 	atomic_store(&pause_parent_after_fork, 1);
 	atomic_store(&parent_fork_paused, 0);
 	atomic_store(&release_parent_fork, 0);
-	atomic_store(&termination_call_started, 0);
 	require(pthread_create(
 		&execution_thread, NULL, run_threaded_execution, &execution) == 0,
 		"create threaded execution");
 	for (int attempt = 0;
-	     attempt < 500 && !atomic_load(&parent_fork_paused);
+	     attempt < TEST_POLL_LIMIT && !atomic_load(&parent_fork_paused);
 	     ++attempt)
 		(void)nanosleep(&pause, NULL);
 	require(atomic_load(&parent_fork_paused),
 		"threaded execution did not reach the fork barrier");
 	wait_for_fixture_output(pid_path);
+	atomic_store(&simulated_reads, 0);
 	require(pthread_create(
 		&termination_thread, NULL, run_threaded_termination, NULL) == 0,
 		"create threaded termination");
+	/* The terminator reads the clock directly before it takes the lock. */
 	for (int attempt = 0;
-	     attempt < 500 && !atomic_load(&termination_call_started);
+	     attempt < TEST_POLL_LIMIT && atomic_load(&simulated_reads) == 0;
 	     ++attempt)
 		(void)nanosleep(&pause, NULL);
-	require(atomic_load(&termination_call_started),
+	require(atomic_load(&simulated_reads) > 0,
 		"threaded termination did not start");
+	/* Give it time to block on the lock, which the test cannot observe. */
 	for (int attempt = 0; attempt < 5; ++attempt)
 		(void)nanosleep(&pause, NULL);
 	atomic_store(&release_parent_fork, 1);
@@ -2046,7 +2168,8 @@ static void wait_for_test_flag(atomic_int *flag, const char *message)
 {
 	struct timespec pause = { 0, 10 * 1000 * 1000 };
 
-	for (int attempt = 0; attempt < 500 && !atomic_load(flag); ++attempt)
+	for (int attempt = 0;
+	     attempt < TEST_POLL_LIMIT && !atomic_load(flag); ++attempt)
 		(void)nanosleep(&pause, NULL);
 	require(atomic_load(flag), message);
 }
@@ -2059,7 +2182,7 @@ static void run_threaded_reaping(
 {
 	struct threaded_execution execution = {
 		.self = self, .fixture = "orphan", .output_path = pid_path,
-		.timeout_ms = 1000
+		.timeout_ms = TEST_LIMIT_MS
 	};
 	pthread_t executor;
 	pthread_t terminator;
@@ -2067,13 +2190,14 @@ static void run_threaded_reaping(
 	char *contents;
 	pid_t descendant;
 	int returned_early;
+	int observed_wait;
 
 	/* Alarm is recovery only; an exhausted production deadline exits 125. */
-	alarm(5);
+	alarm(TEST_HANG_LIMIT_S);
 	/* fork copies the core's cache, but not Linux's subreaper setting. */
 	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
 		"enable reaping supervisor subreaper");
-	wrapper_owner = getpid();
+	start_simulated_clock(NULL, NULL);
 	atomic_store(&pause_group_reap_once, 1);
 	atomic_store(&group_reap_paused, 0);
 	atomic_store(&release_group_reap, 0);
@@ -2088,8 +2212,14 @@ static void run_threaded_reaping(
 	free(contents);
 	require(descendant > 0 && kill(descendant, 0) == 0,
 		"reaping fixture has no unreaped descendant");
-	/* Cancellation gets its own second even after a long normal reap. */
-	(void)nanosleep(&(struct timespec) { 1, 200 * 1000 * 1000 }, NULL);
+	/*
+	 * Cancellation gets its own second even after a long normal reap. Its
+	 * first read starts that second, the next one is just before the end
+	 * or, for a stalled executor, at the end.
+	 */
+	atomic_store(&simulated_ms, 2000);
+	atomic_store(&simulated_next_ms, stall ? 3000 : 2999);
+	atomic_store(&simulated_reads, 0);
 	if (stall) {
 		spawn_posix_terminate_current();
 		_exit(96);
@@ -2099,14 +2229,24 @@ static void run_threaded_reaping(
 		&terminator, NULL, run_threaded_termination, NULL) == 0,
 		"start reaping termination task");
 	wait_for_test_flag(&termination_call_started, "termination task missing");
+	/*
+	 * The executor is paused. The terminator reads once to start its
+	 * deadline and once per pending-reap check. Wait for a second check
+	 * or an early return before releasing the executor.
+	 */
 	for (int attempt = 0;
-	     attempt < 20 && !atomic_load(&termination_call_finished); ++attempt)
+	     attempt < TEST_POLL_LIMIT
+	     && !atomic_load(&termination_call_finished)
+	     && atomic_load(&simulated_reads) < 3;
+	     ++attempt)
 		(void)nanosleep(&pause, NULL);
 	returned_early = atomic_load(&termination_call_finished);
+	observed_wait = atomic_load(&simulated_reads) >= 3;
 	atomic_store(&release_group_reap, 1);
 	require(pthread_join(terminator, NULL) == 0, "join reaping terminator");
 	require(pthread_join(executor, NULL) == 0, "join reaping executor");
 	require(!returned_early, "shutdown returned before descendant reaping");
+	require(observed_wait, "shutdown did not check pending reaping");
 	require(execution.return_code == 0,
 		"paused reaping executor did not complete");
 	require_exited(&execution.result, 0, "paused reaping result");
@@ -2152,7 +2292,7 @@ static void run_threaded_cancellation(
 {
 	pthread_t executor;
 
-	alarm(6);
+	alarm(TEST_HANG_LIMIT_S);
 	/* fork copies the core cache, but not the kernel's subreaper setting. */
 	require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0,
 		"enable cancellation supervisor subreaper");
@@ -2166,6 +2306,10 @@ static void run_threaded_cancellation(
 		require(__real_clock_gettime(CLOCK_MONOTONIC,
 			&group_reap_clock_base) == 0,
 			"initialize group pidfd clock");
+	} else {
+		start_simulated_clock(NULL,
+			strcmp(execution->fixture, "cancel-tree") == 0
+			? execution->fixture_argument : NULL);
 	}
 	require(pthread_create(&executor, NULL, run_threaded_execution,
 		execution) == 0, "start cancellation executor");
@@ -2300,12 +2444,14 @@ static void test_clock_failure(
 	if (supervisor == 0) {
 		pthread_t executor;
 
-		alarm(6);
+		alarm(TEST_HANG_LIMIT_S);
 		(void)close(diagnostic_pipe[0]);
 		require(dup2(diagnostic_pipe[1], STDERR_FILENO) >= 0,
 			"redirect clock diagnostic");
 		(void)close(diagnostic_pipe[1]);
 		if (shutdown) {
+			/* This marker stays, so the executor cannot finish first. */
+			start_simulated_clock(NULL, pid_path);
 			require(pthread_create(&executor, NULL,
 				run_threaded_execution, &execution) == 0,
 				"start clock-failure executor");
@@ -2435,10 +2581,13 @@ static void test_timeout_group(
 	char *pid_content;
 	pid_t descendant;
 
+	start_simulated_clock(pid_path, NULL);
 	require(spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/",
-		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 500, &result) == 0,
+		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL,
+		TEST_LIMIT_MS, &result) == 0,
 		"execute timeout fixture");
+	stop_simulated_clock();
 	require(result.kind == SPAWN_POSIX_TIMED_OUT, "classify timeout");
 	pid_content = read_file(pid_path);
 	descendant = (pid_t)strtol(pid_content, NULL, 10);
@@ -2459,12 +2608,13 @@ static void test_timeout_moved_leader(const char *self, const char *pid_path)
 	pid_t leader;
 	int status;
 
-	alarm(5);
+	start_simulated_clock(pid_path, NULL);
 	require(spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/",
-		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 500,
+		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, TEST_LIMIT_MS,
 		&result) == 0,
 		"execute timeout fixture with a moved leader");
+	stop_simulated_clock();
 	require(result.kind == SPAWN_POSIX_TIMED_OUT, "classify moved timeout");
 	contents = read_file(pid_path);
 	leader = (pid_t)strtol(contents, NULL, 10);
@@ -2493,7 +2643,7 @@ static void test_success_group_cleanup(
 	group_signal_after_reap = 0;
 	require(spawn_posix_execute(
 		self, arguments, 0, empty_environment, "/",
-		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, 1000, &result) == 0,
+		SPAWN_POSIX_TRUNCATE_FILE, pid_path, 0, NULL, -1, &result) == 0,
 		"execute successful orphan fixture");
 	track_group_lifetime = 0;
 	wrapper_owner = -1;
@@ -2593,8 +2743,8 @@ int main(int argc, char *argv[], char *envp[])
 	test_stdin_and_descriptors(self, inherited_fd);
 	test_stream_nofollow(self, symlink_path);
 	test_adopted_child(self, -1, 0);
-	test_adopted_child(self, 5000, 0);
-	test_adopted_child(self, 5000, 1);
+	test_adopted_child(self, TEST_LIMIT_MS, 0);
+	test_adopted_child(self, TEST_LIMIT_MS, 1);
 	pass("exited adopted children are collected during a request");
 	test_terminal_release(self);
 	test_timeout_group(self, pid_path);
