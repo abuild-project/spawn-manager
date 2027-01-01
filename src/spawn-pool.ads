@@ -28,6 +28,7 @@
 --
 
 with Ada.Directories;
+with Ada.Real_Time;
 with Ada.Streams;
 with Ada.Unchecked_Deallocation;
 with Ada.Strings.Unbounded;
@@ -60,12 +61,14 @@ package Spawn.Pool is
      (Manager_Path   : String;
       Manager_Count  : Positive      := 1;
       Socket_Dir     : String        := "/tmp";
-      Socket_Timeout : Duration      := 3.0;
+      Socket_Timeout : Duration      := 10.0;
       Buffer_Size    : Positive      := 8192;
       Log            : Log_Procedure := No_Log'Access);
    --  Start Manager_Count processes from the explicit absolute Manager_Path.
    --  Socket_Dir owns one randomized mode-0700 directory containing every
-   --  manager socket. Socket_Timeout bounds each manager's startup.
+   --  manager socket. Socket_Timeout limits how long Init waits for each
+   --  manager, from the fork until the connection. A manager that is ready at
+   --  the last check is used, even if the limit has just expired.
    --  Buffer_Size is the active request and response frame bound and may not
    --  exceed the fixed protocol maximum. A relative Socket_Dir remains
    --  relative on the wire to protect the AF_UNIX length budget; Init
@@ -158,19 +161,29 @@ private
    --  Socket removal operation. A named indirection keeps the cleanup error
    --  path deterministic for the child-package tests.
 
+   type Clock_Function is access function return Ada.Real_Time.Time;
+   type Pause_Procedure is access procedure (Interval : Duration);
+
+   procedure Pause (Interval : Duration);
+   --  Suspend the caller for Interval.
+
+   Startup_Clock : Clock_Function  := Ada.Real_Time.Clock'Access;
+   Startup_Pause : Pause_Procedure := Pause'Access;
+   --  Time used while Init waits for a manager. These indirections let the
+   --  child-package tests check the limit with a simulated clock.
+
    procedure Free is new Ada.Unchecked_Deallocation
      (Object => Anet.Sockets.Unix.TCP_Socket_Type,
       Name   => Socket_Handle);
    --  Free allocated socket memory.
 
    procedure Connect_Retry_On_Refused
-     (Socket : Socket_Handle;
-      Path   : Anet.Sockets.Unix.Path_Type;
-      Count  : Positive);
-   --  Try to connect to socket. If the socket responds with connection
-   --  refused, sleep one second and retry. This might happen if the manager
-   --  created the socket but is not yet ready to accept connections.
-   --  Raises custom Connection_Refused exception if socket refuses connection
-   --  after Count tries.
+     (Socket   : Socket_Handle;
+      Path     : Anet.Sockets.Unix.Path_Type;
+      Deadline : Ada.Real_Time.Time);
+   --  Connect to the socket of a manager. The manager creates its socket
+   --  shortly before it accepts connections, so retry a refused connection
+   --  and log the first retry. Try at least once and raise Connection_Refused
+   --  if the socket still refuses at Deadline.
 
 end Spawn.Pool;
