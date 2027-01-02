@@ -16,6 +16,8 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+## [0.3.6] - 2027-01-02
+
 ### Changed
 
 - `Spawn.Pool.Init` starts managers without a pause that grows with
