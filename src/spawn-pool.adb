@@ -64,6 +64,10 @@ package body Spawn.Pool is
    --  Keep in sync with REAP_LIMIT_MS in spawn-posix.c.
    Reap_Allowance_MS : constant Interfaces.Integer_64 := 600_000;
 
+   Startup_Poll_Interval : constant Duration := 0.001;
+   --  Managers start one after another and are ready within milliseconds, so
+   --  a longer pause would add up for a large pool.
+
    function C_Chmod (Path : CS.chars_ptr; Mode : C.unsigned) return C.int
      with Import,
           Convention    => C,
@@ -409,10 +413,11 @@ package body Spawn.Pool is
    -------------------------------------------------------------------------
 
    procedure Connect_Retry_On_Refused
-     (Socket : Socket_Handle;
-      Path   : Anet.Sockets.Unix.Path_Type;
-      Count  : Positive)
+     (Socket   : Socket_Handle;
+      Path     : Anet.Sockets.Unix.Path_Type;
+      Deadline : Ada.Real_Time.Time)
    is
+      use type Ada.Real_Time.Time;
 
       function Is_Refused (Msg : String) return Boolean;
       --  Returns True if the given message contains the pattern 'Connection
@@ -426,34 +431,32 @@ package body Spawn.Pool is
             Pattern => "Connection refused") > 0;
       end Is_Refused;
 
-      Refused : Boolean;
+      Retrying : Boolean := False;
    begin
-      for I in 1 .. Count loop
-         Refused := False;
-
+      loop
          begin
             Socket.Connect (Path => Path);
-
+            return;
          exception
             when E : Anet.Socket_Error =>
-               Refused := Is_Refused
-                 (Msg => Ada.Exceptions.Exception_Message (X => E));
-               if not Refused then
+               if not Is_Refused
+                 (Msg => Ada.Exceptions.Exception_Message (X => E))
+               then
                   raise;
                end if;
          end;
 
-         if not Refused then
-            return;
+         if Startup_Clock.all >= Deadline then
+            raise Connection_Refused with "Socket '" & String (Path)
+              & "' still refuses connection";
          end if;
-
-         Pool_Log (Msg => "Socket '" & String (Path) & "' refused "
-            & "connection, retrying in one second ...");
-         delay 1.0;
+         if not Retrying then
+            Pool_Log (Msg => "Socket '" & String (Path)
+                      & "' refused connection, retrying ...");
+            Retrying := True;
+         end if;
+         Startup_Pause (Interval => Startup_Poll_Interval);
       end loop;
-
-      raise Connection_Refused with "Socket '" & String (Path) & "' still "
-        & "refuses connection after" & Count'Img & " tries";
    end Connect_Retry_On_Refused;
 
    -------------------------------------------------------------------------
@@ -686,14 +689,17 @@ package body Spawn.Pool is
      (Manager_Path   : String;
       Manager_Count  : Positive      := 1;
       Socket_Dir     : String        := "/tmp";
-      Socket_Timeout : Duration      := 3.0;
+      Socket_Timeout : Duration      := 10.0;
       Buffer_Size    : Positive      := 8192;
       Log            : Log_Procedure := No_Log'Access)
    is
+      use type Ada.Real_Time.Time;
+
       procedure Connect_And_Register
         (Pid             : GNAT.Expect.Process_Descriptor;
          Address         : String;
-         Cleanup_Address : String);
+         Cleanup_Address : String;
+         Deadline        : Ada.Real_Time.Time);
       --  Connect one started manager and transfer its socket into the pool.
 
       procedure Start_Manager
@@ -701,10 +707,16 @@ package body Spawn.Pool is
          Cleanup_Directory : String);
       --  Spawn, connect and register one manager, or undo partial startup.
 
+      procedure Wait_For_Socket
+        (Address  : String;
+         Deadline : Ada.Real_Time.Time);
+      --  Wait until the started manager has created its socket.
+
       procedure Connect_And_Register
         (Pid             : GNAT.Expect.Process_Descriptor;
          Address         : String;
-         Cleanup_Address : String)
+         Cleanup_Address : String;
+         Deadline        : Ada.Real_Time.Time)
       is
          Socket   : Socket_Handle := new Anet.Sockets.Unix.TCP_Socket_Type;
          Inserted : Boolean := False;
@@ -712,11 +724,11 @@ package body Spawn.Pool is
          Socket.Init;
          Spawn.Transport.Set_Close_On_Exec
            (Descriptor => Socket.Get_Socket);
-         Connect_Retry_On_Refused
-           (Socket => Socket,
-            Path   => Anet.Sockets.Unix.Path_Type (Address),
-            Count  => 5);
          Socket.Set_Nonblocking_Mode;
+         Connect_Retry_On_Refused
+           (Socket   => Socket,
+            Path     => Anet.Sockets.Unix.Path_Type (Address),
+            Deadline => Deadline);
          Sockets.Insert_Socket
            (S =>
               (Socket_Address => To_Unbounded_String (Address),
@@ -753,6 +765,7 @@ package body Spawn.Pool is
             Name                 => Address_Suffix);
 
          Arguments  : GNAT.OS_Lib.Argument_List_Access := null;
+         Deadline   : Ada.Real_Time.Time;
          Pid        : GNAT.Expect.Process_Descriptor;
          Registered : Boolean := False;
          Started    : Boolean := False;
@@ -806,6 +819,8 @@ package body Spawn.Pool is
          Arguments := new GNAT.OS_Lib.Argument_List'
            (new String'(Buffer_Size'Img),
             new String'(Address));
+         Deadline := Startup_Clock.all
+           + Ada.Real_Time.To_Time_Span (Socket_Timeout);
          begin
             GNAT.Expect.Non_Blocking_Spawn
               (Descriptor  => Pid,
@@ -826,13 +841,12 @@ package body Spawn.Pool is
          Pool_Log
            (Msg => "Waiting for socket '" & Address
               & "' to become available");
-         Anet.Util.Wait_For_File
-           (Path     => Address,
-            Timespan => Socket_Timeout);
+         Wait_For_Socket (Address => Address, Deadline => Deadline);
          Connect_And_Register
            (Pid             => Pid,
             Address         => Address,
-            Cleanup_Address => Cleanup_Address);
+            Cleanup_Address => Cleanup_Address,
+            Deadline        => Deadline);
          --  From this point the protected pool owns the manager. Set the
          --  surrounding flag before invoking the fallible user callback so
          --  unwind cleanup cannot treat the registered manager as local.
@@ -846,6 +860,21 @@ package body Spawn.Pool is
             Stop_Unregistered_Manager;
             raise;
       end Start_Manager;
+
+      procedure Wait_For_Socket
+        (Address  : String;
+         Deadline : Ada.Real_Time.Time)
+      is
+      begin
+         while not Ada.Directories.Exists (Name => Address) loop
+            if Startup_Clock.all >= Deadline then
+               raise Anet.Util.Wait_Timeout with "Socket '" & Address
+                 & "' not available after" & Socket_Timeout'Img
+                 & " second(s)";
+            end if;
+            Startup_Pause (Interval => Startup_Poll_Interval);
+         end loop;
+      end Wait_For_Socket;
    begin
       Require_C_String (Value => Manager_Path, Name => "manager path");
       Require_C_String (Value => Socket_Dir, Name => "socket directory");
@@ -964,6 +993,14 @@ package body Spawn.Pool is
          --  A diagnostic callback must not break manager reaping.
          null;
    end Log_Manager_Output;
+
+   -------------------------------------------------------------------------
+
+   procedure Pause (Interval : Duration)
+   is
+   begin
+      delay Interval;
+   end Pause;
 
    -------------------------------------------------------------------------
 

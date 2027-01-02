@@ -76,7 +76,13 @@ package Spawn.Pool.Tests is
    --  Verify per-request directories and reuse after a rejected directory.
 
    procedure Failed_Init_Cleanup;
-   --  Verify an unregistered manager and its private directory are cleaned.
+   --  Verify an unregistered manager and its private directory are cleaned
+   --  exactly when the startup limit expires, and a longer limit does not
+   --  lengthen the pause between two checks.
+
+   procedure Init_Keeps_Startup_Limit;
+   --  Verify a late socket does not restart the limit for the connection, and
+   --  a manager that is ready at the last check is used.
 
    procedure Parallel_Execution;
    --  Verify parallel command execution.

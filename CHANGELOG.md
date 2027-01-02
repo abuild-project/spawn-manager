@@ -16,6 +16,20 @@ Gitlink even when the two Spawn Manager commits are not direct ancestors.
 
 ## [Unreleased]
 
+### Changed
+
+- `Spawn.Pool.Init` starts managers without a pause that grows with
+  `Socket_Timeout`. With a timeout of ten seconds, each manager took 0.1
+  seconds; now it takes about one millisecond. A refused connection is
+  retried at the same short interval instead of after one second.
+
+### Fixed
+
+- `Socket_Timeout` is now the real limit for waiting until a manager starts,
+  including its first connection. Before, ten seconds became about 100 seconds
+  and values below one second became shorter. The default is now ten seconds,
+  because the previous default of three seconds allowed about nine.
+
 ## [0.3.5] - 2026-12-31
 
 ### Fixed

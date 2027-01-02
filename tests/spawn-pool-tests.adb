@@ -131,6 +131,34 @@ package body Spawn.Pool.Tests is
    procedure Test_Log (Msg : String);
    --  Append message to test buffer.
 
+   Startup_Limit   : constant Duration := 1.0;
+   Startup_Listens : Boolean           := False;
+   Startup_Retries : Natural           := 0;
+   Startup_Server  : Anet.Sockets.Unix.TCP_Socket_Type;
+   --  Simulated manager socket and its observed connection retries.
+
+   Simulated_Time  : Ada.Real_Time.Time;
+   Simulated_Reads : Natural;
+   Longest_Pause   : Duration;
+   --  Simulated clock of the manager startup and its observed use.
+
+   function Simulated_Clock return Ada.Real_Time.Time;
+   --  Return the simulated time. Fail if a startup reads it endlessly.
+
+   procedure Simulated_Pause (Interval : Duration);
+   --  Advance the simulated time instead of suspending the caller.
+
+   procedure Use_Simulated_Time;
+   --  Reset the simulated clock and select it for the manager startup.
+
+   procedure Use_Real_Time;
+   --  Select the real clock for the manager startup again.
+
+   procedure Startup_Log (Msg : String);
+   --  Create the socket when the pool waits for it, but only after
+   --  Startup_Limit has passed. Accept connections at once if Startup_Listens
+   --  is set, otherwise after the pool has reported a refused connection.
+
    procedure Slow_Reap_Log (Msg : String);
    --  Let the fixture reply only after its complete diagnostic was logged.
 
@@ -775,7 +803,8 @@ package body Spawn.Pool.Tests is
 
    procedure Connect_Retry_On_Refused
    is
-      S_Server : Anet.Sockets.Unix.TCP_Socket_Type;
+      use Ada.Real_Time;
+
       S_Client : Socket_Handle
         := new Anet.Sockets.Unix.TCP_Socket_Type;
       Path     : constant Anet.Sockets.Unix.Path_Type
@@ -789,81 +818,55 @@ package body Spawn.Pool.Tests is
       is
       begin
          S_Client.Close;
-         S_Server.Close;
+         Startup_Server.Close;
          Free (X => S_Client);
          Spawn.Pool.Cleanup;
          Pool_Log := null;
+         Use_Real_Time;
       end Cleanup;
    begin
-      Pool_Log := Ada.Text_IO.Put_Line'Access;
+      Use_Simulated_Time;
+      Pool_Log := Startup_Log'Access;
+      Startup_Retries := 0;
 
-      S_Server.Init;
+      Startup_Server.Init;
       S_Client.Init;
 
       --  Socket error, but not connection refused.
 
       begin
-         Connect_Retry_On_Refused (Socket => S_Client,
-                                   Path   => Path,
-                                   Count  => 2);
+         Connect_Retry_On_Refused (Socket   => S_Client,
+                                   Path     => Path,
+                                   Deadline => Simulated_Time + Seconds (1));
          Fail (Message => "Exception expected");
 
       exception
          when Anet.Socket_Error => null;
       end;
 
-      S_Server.Bind (Path => Path);
+      Startup_Server.Bind (Path => Path);
 
-      --  Connection refused error.
+      --  An expired deadline allows one attempt and no retry.
 
       begin
-         Connect_Retry_On_Refused (Socket => S_Client,
-                                   Path   => Path,
-                                   Count  => 2);
+         Connect_Retry_On_Refused (Socket   => S_Client,
+                                   Path     => Path,
+                                   Deadline => Simulated_Time);
          Fail (Message => "Exception expected");
 
       exception
          when Connection_Refused => null;
       end;
+      Assert (Condition => Startup_Retries = 0,
+              Message   => "retry after the deadline");
 
-      --  Reconnect succesful.
+      --  The server starts to listen when the first refusal is reported.
 
-      declare
-         Listen_Exception : Boolean := False;
-
-         task Listen;
-         task body Listen
-         is
-         begin
-            delay 2.0;
-            S_Server.Listen;
-
-         exception
-            when E : others =>
-               Ada.Text_IO.Put_Line
-                 (Ada.Exceptions.Exception_Information (X => E));
-               Listen_Exception := True;
-         end Listen;
-      begin
-         Connect_Retry_On_Refused (Socket => S_Client,
-                                   Path   => Path,
-                                   Count  => 6);
-
-         Assert (Condition => not Listen_Exception,
-                 Message   => "Exception in listener");
-
-         if not Listen'Terminated then
-            abort Listen;
-         end if;
-
-      exception
-         when others =>
-            if not Listen'Terminated then
-               abort Listen;
-            end if;
-            Cleanup;
-            raise;
-      end;
+      Connect_Retry_On_Refused (Socket   => S_Client,
+                                Path     => Path,
+                                Deadline => Simulated_Time + Seconds (1));
+      Assert (Condition => Startup_Retries = 1,
+              Message   => "connection was not refused first");
 
       Cleanup;
 
@@ -1667,29 +1670,113 @@ package body Spawn.Pool.Tests is
    procedure Failed_Init_Cleanup
    is
       use Ada.Directories;
+      use Ada.Real_Time;
 
       Directory : constant String := "obj/init-failure-"
         & Anet.Util.Random_String (Len => 8);
-   begin
-      Create_Directory (New_Directory => Directory);
+
+      procedure Expect_Timeout (Limit : Duration);
+      --  Verify Init gives up when Limit has expired and removes its files.
+
+      procedure Expect_Timeout (Limit : Duration)
+      is
+         Started : Time;
       begin
-         Spawn.Pool.Init
-           (Manager_Path   => "/bin/true",
-            Socket_Dir     => Directory,
-            Socket_Timeout => 0.050,
-            Log            => Ada.Text_IO.Put_Line'Access);
-         Fail (Message => "short-lived manager unexpectedly initialized");
-      exception
-         when Anet.Util.Wait_Timeout => null;
-      end;
-      Delete_Directory (Directory => Directory);
+         Use_Simulated_Time;
+         Started := Simulated_Time;
+         Create_Directory (New_Directory => Directory);
+         begin
+            Spawn.Pool.Init
+              (Manager_Path   => "/bin/true",
+               Socket_Dir     => Directory,
+               Socket_Timeout => Limit,
+               Log            => Ada.Text_IO.Put_Line'Access);
+            Fail (Message => "short-lived manager unexpectedly initialized");
+         exception
+            when Anet.Util.Wait_Timeout => null;
+         end;
+         Assert (Condition => Simulated_Time - Started = To_Time_Span (Limit),
+                 Message   => "startup did not end at its limit");
+         Delete_Directory (Directory => Directory);
+      end Expect_Timeout;
+
+      First_Pause : Duration;
+   begin
+      Expect_Timeout (Limit => 0.050);
+      First_Pause := Longest_Pause;
+      Expect_Timeout (Limit => 1.0);
+      Assert (Condition => Longest_Pause = First_Pause,
+              Message   => "pause between checks depends on the limit");
+      Use_Real_Time;
    exception
       when others =>
+         Use_Real_Time;
          if Exists (Name => Directory) then
             Delete_Tree (Directory => Directory);
          end if;
          raise;
    end Failed_Init_Cleanup;
+
+   -------------------------------------------------------------------------
+
+   procedure Init_Keeps_Startup_Limit
+   is
+      use Ada.Directories;
+
+      Directory : constant String := "obj/init-limit-"
+        & Anet.Util.Random_String (Len => 8);
+
+      procedure Init;
+      --  Start a manager whose socket is created by Startup_Log.
+
+      procedure Init
+      is
+      begin
+         Startup_Retries := 0;
+         Startup_Server.Init;
+         Spawn.Pool.Init
+           (Manager_Path   => "/bin/true",
+            Socket_Dir     => Directory,
+            Socket_Timeout => Startup_Limit,
+            Log            => Startup_Log'Access);
+      end Init;
+   begin
+      Use_Simulated_Time;
+      Create_Directory (New_Directory => Directory);
+
+      --  The socket refuses connections. A new limit for the connection would
+      --  allow a retry, and the retry would succeed.
+
+      Startup_Listens := False;
+      begin
+         Init;
+         Fail (Message => "connection received a new limit");
+      exception
+         when Connection_Refused => null;
+      end;
+      Assert (Condition => Startup_Retries = 0,
+              Message   => "retry after the startup limit");
+      Startup_Server.Close;
+
+      --  The socket accepts connections, so the manager is used although the
+      --  limit has expired.
+
+      Startup_Listens := True;
+      Init;
+      Spawn.Pool.Cleanup;
+      Startup_Server.Close;
+      Use_Real_Time;
+      Delete_Directory (Directory => Directory);
+   exception
+      when others =>
+         Spawn.Pool.Cleanup;
+         Startup_Server.Close;
+         Use_Real_Time;
+         if Exists (Name => Directory) then
+            Delete_Tree (Directory => Directory);
+         end if;
+         raise;
+   end Init_Keeps_Startup_Limit;
 
    -------------------------------------------------------------------------
 
@@ -1745,6 +1832,9 @@ package body Spawn.Pool.Tests is
       T.Add_Test_Routine
         (Routine => Failed_Init_Cleanup'Access,
          Name    => "Clean failed manager initialization");
+      T.Add_Test_Routine
+        (Routine => Init_Keeps_Startup_Limit'Access,
+         Name    => "Keep one limit for the complete manager startup");
       T.Add_Test_Routine
         (Routine => Directory_Collision_Ownership'Access,
          Name    => "Preserve foreign directory on collision");
@@ -2843,6 +2933,29 @@ package body Spawn.Pool.Tests is
 
    -------------------------------------------------------------------------
 
+   function Simulated_Clock return Ada.Real_Time.Time
+   is
+   begin
+      Simulated_Reads := Simulated_Reads + 1;
+      if Simulated_Reads > 10_000 then
+         raise Program_Error with "manager startup does not end";
+      end if;
+      return Simulated_Time;
+   end Simulated_Clock;
+
+   -------------------------------------------------------------------------
+
+   procedure Simulated_Pause (Interval : Duration)
+   is
+      use type Ada.Real_Time.Time;
+   begin
+      Simulated_Time := Simulated_Time
+        + Ada.Real_Time.To_Time_Span (Interval);
+      Longest_Pause := Duration'Max (Longest_Pause, Interval);
+   end Simulated_Pause;
+
+   -------------------------------------------------------------------------
+
    procedure Slow_Reap_Log (Msg : String)
    is
       Ack : Ada.Text_IO.File_Type;
@@ -2952,6 +3065,34 @@ package body Spawn.Pool.Tests is
 
    -------------------------------------------------------------------------
 
+   procedure Startup_Log (Msg : String)
+   is
+      Prefix : constant String := "Waiting for socket '";
+   begin
+      if Ada.Strings.Fixed.Index (Source => Msg, Pattern => Prefix) = 1 then
+         --  Exceed the limit. A check with ">" would not notice a socket that
+         --  appears exactly at the limit.
+         Simulated_Pause (Interval => Startup_Limit + 0.001);
+         Startup_Server.Bind
+           (Path => Anet.Sockets.Unix.Path_Type
+              (Msg (Msg'First + Prefix'Length
+               .. Ada.Strings.Fixed.Index
+                 (Source  => Msg,
+                  Pattern => "' to become available") - 1)));
+         if Startup_Listens then
+            Startup_Server.Listen;
+         end if;
+      elsif Ada.Strings.Fixed.Index
+        (Source  => Msg,
+         Pattern => "refused connection, retrying") > 0
+      then
+         Startup_Retries := Startup_Retries + 1;
+         Startup_Server.Listen;
+      end if;
+   end Startup_Log;
+
+   -------------------------------------------------------------------------
+
    procedure Test_Log (Msg : String)
    is
    begin
@@ -2965,6 +3106,27 @@ package body Spawn.Pool.Tests is
    begin
       raise Test_Log_Exception;
    end Test_Log_Error;
+
+   -------------------------------------------------------------------------
+
+   procedure Use_Real_Time
+   is
+   begin
+      Startup_Clock := Ada.Real_Time.Clock'Access;
+      Startup_Pause := Pause'Access;
+   end Use_Real_Time;
+
+   -------------------------------------------------------------------------
+
+   procedure Use_Simulated_Time
+   is
+   begin
+      Simulated_Time  := Ada.Real_Time.Clock;
+      Simulated_Reads := 0;
+      Longest_Pause   := 0.0;
+      Startup_Clock   := Simulated_Clock'Access;
+      Startup_Pause   := Simulated_Pause'Access;
+   end Use_Simulated_Time;
 
    -------------------------------------------------------------------------
 
